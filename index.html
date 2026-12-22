@@ -100,7 +100,7 @@ summary .chev{width:15px;height:15px;transition:transform .15s}details[open]>sum
 .more{display:block;width:100%;border:0;border-top:1px solid var(--line);border-radius:0;font-size:13.5px;color:var(--dim)}
 .diff .k{color:light-dark(#8a2f8f,#d79be0)}.diff .s{color:light-dark(#8a4b00,#e5b472)}.diff .n{color:light-dark(#0b5cad,#83b9f5)}.diff .f{color:light-dark(#0b6275,#7fd0de)}.diff .c{color:light-dark(#636363,#999);font-style:italic}
 
-footer{position:relative;padding:0 24px 12px}
+footer{position:relative;padding:0 24px 20px}
 footer::before{content:'';position:absolute;inset:-36px 0 auto;height:36px;background:linear-gradient(transparent,var(--bg));pointer-events:none}
 #down{position:absolute;left:50%;top:-50px;translate:-50% 0;background:var(--panel);color:var(--text);border:1px solid var(--line)}#down[hidden]{display:none}
 #box{border:1px solid var(--line);background:var(--card);border-radius:30px;padding:16px 16px 14px}
@@ -117,7 +117,6 @@ footer::before{content:'';position:absolute;inset:-36px 0 auto;height:36px;backg
 #send .halt{display:none;fill:currentColor;stroke:none}#send.busy .halt{display:block}#send.busy .go{display:none}
 #pics{display:flex;gap:8px;flex-wrap:wrap}#pics:not(:empty){margin:0 4px 12px}
 #pics button{display:flex;align-items:center;gap:8px;border-style:dashed;padding:5px 12px 5px 6px;font-size:14px}#pics img{width:32px;height:24px;object-fit:cover;border-radius:8px}#pics svg{width:14px;height:14px;color:var(--dim)}
-.fine{text-align:center;color:var(--dim);font-size:12.5px;margin-top:10px}
 
 dialog{border:1px solid var(--line);border-radius:28px;background:var(--card);color:var(--text);width:min(620px,92vw);max-height:82vh;padding:26px 28px;box-shadow:0 24px 80px #0007}
 dialog::backdrop{background:#0008}
@@ -171,7 +170,6 @@ input[type=checkbox]:checked{background:var(--accent)}input[type=checkbox]:check
         <button id="send" class="main" aria-label="Send"><svg class="go"><use href="#i-arrow"/></svg><svg class="halt"><use href="#i-halt"/></svg></button>
       </div>
     </div>
-    <div class="fine">Glimmer can make mistakes. Check anything important.</div>
   </div>
 </footer>
 <dialog id="dlg"><h2>Tools</h2><small>Each tool you turn on makes the first reply slower, because Glimmer has to read its description.</small>
