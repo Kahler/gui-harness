@@ -48,6 +48,7 @@ details{color:var(--dim);font-size:14px;margin-bottom:8px}summary{cursor:pointer
 .tool{border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:var(--card)}
 .tool.ask{border-color:var(--warn)}
 .tool pre{background:var(--bg);margin-top:8px;max-height:260px;white-space:pre-wrap;overflow-wrap:anywhere}
+.diff span{display:block;padding:0 6px;min-height:1.5em}.diff .plus{background:light-dark(#d9f2e3,#173d2b)}.diff .minus{background:light-dark(#fbe0dd,#4a2320)}.diff .hunk{color:var(--dim)}
 .tool details{margin:6px 0 0}
 .acts{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 .err{color:var(--bad)}.note{color:var(--warn);font-size:14px}
@@ -153,22 +154,37 @@ function fillBot(d,m){
 }
 function drawTool(m){
   const d=el('div','tool'+(m._state==='ask'?' ask':''));
-  const label={ask:'Glimmer wants to use',run:'Running',done:'Used',fail:'Failed',denied:'Not allowed'}[m._state]||'Used';
+  const label={ask:'Glimmer wants to use',run:'Running',done:'Used',fail:'Failed',denied:'Not allowed',undone:'Undone:'}[m._state]||'Used';
   const h=el('div','',label+' '); h.append(el('strong','',m.name)); d.append(h);
   const a=m._args||{}, keys=Object.keys(a);
   const text=keys.map(k=>`${k}: ${typeof a[k]==='string'?a[k]:JSON.stringify(a[k],null,1)}`).join('\n');
   if(m._state==='ask'){
-    if(text)d.append(el('pre','',text));
-    if(m.name==='run_command')d.append(el('div','note','Commands are not limited to the workspace. They can reach anything you can.'));
+    if(m._exists&&m.name==='write_file')d.append(el('div','note','This replaces a file that already exists.'));
+    if(m._diff!=null)d.append(el('div','meta',a.path),drawDiff(m._diff));else if(text)d.append(el('pre','',text));
+    if(m.name==='run_command')d.append(el('div','note','Can change files only in the workspace, but can use the internet and read most of your files. Undo does not cover commands.'));
     const acts=el('div','acts');
     acts.append(btn('Allow','main',()=>m._answer('yes')));
     if(!m._once)acts.append(btn('Always allow until reload','',()=>m._answer('always')));
     acts.append(btn("Don't allow",'',()=>m._answer('no')));d.append(acts);
   }else{
     const t=el('details');t.append(el('summary','','Details'));
-    if(text)t.append(el('pre','',text));if(m.content)t.append(el('pre','',m.content));d.append(t);
+    if(m._diff!=null)t.append(el('div','meta',a.path),drawDiff(m._diff));else if(text)t.append(el('pre','',text));
+    if(m.content)t.append(el('pre','',m.content));d.append(t);
+    if(m._undo){const acts=el('div','acts');acts.append(btn('Undo','',()=>undo(m)));d.append(acts)}
+    if(m._undoErr)d.append(el('div','err',m._undoErr));
   }
   return d;
+}
+function drawDiff(s){
+  const p=el('pre','diff');
+  for(const l of s?s.split('\n'):['(no changes)'])p.append(el('span',{'+':'plus','-':'minus','@':'hunk'}[l[0]]||'',l));
+  return p;
+}
+async function undo(m){
+  if(run)return;
+  const r=await (await api('/api/undo',{method:'POST',body:JSON.stringify({id:m._undo})})).json();
+  if(r.ok){m._undo=null;m._undoErr=null;m._state='undone';m.content+='\n[The user later undid this change.]'}else m._undoErr=r.error;
+  redraw(m);await save();
 }
 function draw(){
   const box=$('msgs');box.replaceChildren();
@@ -262,6 +278,12 @@ async function useTool(c,signal){
   add(m);
   const finish=(state,text)=>{m._state=state;m.content=text;redraw(m)};
   if(bad)return finish('fail',bad);
+  let seen;
+  if(m.name==='write_file'||m.name==='edit_file'){
+    const p=await api('/api/preview',{method:'POST',body:JSON.stringify({name:m.name,arguments:m._args})}).then(r=>r.json()).catch(e=>({output:'Error: '+e.message}));
+    if(!p.ok)return finish('fail',p.output??p.error);
+    seen=p.seen;m._diff=p.diff;m._exists=p.exists;
+  }
   if(t.ask&&!always.has(t.name)){
     m._state='ask';m._once=t.once;
     const a=await new Promise(res=>{m._answer=res;signal.addEventListener('abort',()=>res('no'),{once:true});redraw(m)});
@@ -270,7 +292,8 @@ async function useTool(c,signal){
     m._state='run';redraw(m);
   }
   try{
-    const r=await (await api('/api/tool',{method:'POST',body:JSON.stringify({name:m.name,arguments:m._args}),signal})).json();
+    const r=await (await api('/api/tool',{method:'POST',body:JSON.stringify({name:m.name,arguments:m._args,seen}),signal})).json();
+    if(r.undo)m._undo=r.undo;
     finish(r.ok?'done':'fail',r.output??r.error);
   }catch(e){finish('fail',signal.aborted?'Cancelled by the user. It may have partly run.':'Error: '+e.message)}
 }

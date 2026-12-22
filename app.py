@@ -3,7 +3,7 @@
 # dependencies = ["starlette>=1.0,<2", "uvicorn", "httpx", "mcp==2.4.*"]
 # ///
 """Local GUI harness for Muse Glimmer. Start with: uv run app.py"""
-import argparse, asyncio, contextlib, inspect, json, os, re, secrets, shutil, signal, webbrowser
+import argparse, asyncio, base64, contextlib, difflib, hashlib, inspect, json, os, re, secrets, shutil, signal, tempfile, webbrowser
 from pathlib import Path
 
 import httpx, uvicorn
@@ -18,6 +18,7 @@ from starlette.routing import Route
 
 ROOT = Path(__file__).resolve().parent
 CHATS = ROOT / "chats"
+UNDO = ROOT / "undo"
 MCP_FILE = ROOT / "mcp.json"
 TOKEN = secrets.token_urlsafe(32)
 MAX_OUT = 12_000  # characters of tool output given to the model (about 20s of reading)
@@ -61,26 +62,113 @@ def read_file(path, start_line=1):
     return clip("".join(lines[max(int(start_line), 1) - 1:])) or "(empty)"
 
 
+# write_file and edit_file only work out the new content. change() saves it, so that
+# previews, stale checks and undo behave the same for both.
 def write_file(path, content):
-    p = inside(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content)
-    return f"Wrote {len(content)} characters to {path}"
+    return content
 
 
 def edit_file(path, old_text, new_text):
-    p = inside(path)
-    s = p.read_text()
+    s = inside(path).read_bytes().decode()  # bytes, so Windows line endings survive
     n = s.count(old_text) if old_text else 0
     if n != 1:
         raise ValueError(f"old_text must appear exactly once in the file; it appears {n} times")
-    p.write_text(s.replace(old_text, new_text))
-    return f"Edited {path}"
+    return s.replace(old_text, new_text)
+
+
+CHANGES = {"write_file": write_file, "edit_file": edit_file}
+
+
+def digest(b):
+    return "missing" if b is None else hashlib.sha256(b).hexdigest()
+
+
+def plan(name, a):
+    p = inside(a["path"])
+    if p.is_dir():
+        raise ValueError("That path is a folder")
+    return p, p.read_bytes() if p.exists() else None, CHANGES[name](**a).encode()
+
+
+def preview(name, a):
+    p, before, after = plan(name, a)
+    try:
+        old = (before or b"").decode().splitlines()
+        lines = list(difflib.unified_diff(old, after.decode().splitlines(), lineterm="", n=3))[2:]
+    except UnicodeDecodeError:
+        lines = ["(the current file is not text)"]
+    if len(lines) > 600:
+        lines = lines[:600] + [f"({len(lines) - 600} more lines not shown)"]
+    return {"ok": True, "exists": before is not None, "seen": digest(before), "diff": "\n".join(lines)}
+
+
+def change(name, a, seen):
+    p, before, after = plan(name, a)
+    if seen and digest(before) != seen:
+        raise ValueError("The file changed after the user reviewed this edit. Read it again and retry.")
+    uid = secrets.token_hex(12)
+    UNDO.mkdir(exist_ok=True)
+    (UNDO / f"{uid}.json").write_text(json.dumps({
+        "path": str(p), "after": digest(after), "before": None if before is None else base64.b64encode(before).decode()}))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(after)
+    return f"{'Created' if before is None else 'Updated'} {a['path']}", uid
+
+
+def undo_change(uid):
+    f = UNDO / f"{uid}.json"
+    if not re.fullmatch(r"[0-9a-f]{24}", uid) or not f.exists():
+        raise ValueError("There is no saved copy for this change")
+    d = json.loads(f.read_text())
+    p = Path(d["path"])
+    if p.resolve() != p or not p.is_relative_to(WORK):
+        raise ValueError("That file is not in the current workspace")
+    if digest(p.read_bytes() if p.exists() else None) != d["after"]:
+        raise ValueError("The file has changed since then, so undoing would lose newer work")
+    if d["before"] is None:
+        p.unlink()
+    else:
+        p.write_bytes(base64.b64decode(d["before"]))
+    f.unlink()
+
+
+# ---------- command sandbox ----------
+# Commands may write only to the workspace and a temp folder, may not read common secrets,
+# and may not ask other programs (or this app) to act for them.
+SECRETS = [".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".docker", ".kube", ".config/gh", ".config/gcloud",
+           ".cache/huggingface/token", ".claude", ".claude.json", ".codex", "Library/Keychains", "Library/Cookies",
+           "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox", "Library/Safari",
+           "Library/Messages", "Library/Mail"]
+SANDBOX = """(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath (param "WORK")) (subpath (param "TMP"))
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper") (regex #"^/dev/fd/"))
+(deny file-read* file-write* %s)
+(deny appleevent-send)
+(deny job-creation)
+(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl")
+  (literal "/usr/bin/crontab") (literal "/usr/bin/at"))
+(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents"))
+(deny network-outbound (remote ip "localhost:%d") (literal "/private/var/run/docker.sock") (subpath (param "HOME")))
+"""
+TMP = Path(tempfile.mkdtemp(prefix="glimmer-")).resolve()
+
+
+def sandboxed(command):
+    home = Path.home().resolve()
+    # The app's own data is off limits too, unless the workspace is the app folder itself.
+    private = [home / s for s in SECRETS] + [CHATS, UNDO, MCP_FILE]
+    rules = " ".join(f"(subpath {json.dumps(str(p), ensure_ascii=False)})" for p in private)
+    return ["/usr/bin/sandbox-exec", "-D", f"WORK={WORK}", "-D", f"TMP={TMP}", "-D", f"HOME={home}",
+            "-p", SANDBOX % (rules, args.port), "/bin/zsh", "-c", command]
 
 
 async def run_command(command):
-    p = await asyncio.create_subprocess_shell(
-        command, cwd=WORK, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+    env = {**os.environ, "TMPDIR": str(TMP), "XDG_CACHE_HOME": str(TMP), "UV_CACHE_DIR": str(TMP / "uv"),
+           "PIP_CACHE_DIR": str(TMP / "pip"), "npm_config_cache": str(TMP / "npm")}
+    p = await asyncio.create_subprocess_exec(
+        *sandboxed(command), cwd=WORK, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, start_new_session=True)
     try:
         out, _ = await asyncio.wait_for(p.communicate(), 120)
@@ -109,8 +197,8 @@ BUILTIN = {s[2]["name"]: s for s in (
          content=("string", "The full file content")),
     spec(edit_file, "Replace one exact piece of text in a workspace file.", True, path=P,
          old_text=("string", "Exact text to replace; must occur once"), new_text=("string", "Replacement text")),
-    spec(run_command, "Run a shell command on the user's Mac, starting in the workspace folder.", True,
-         command=("string", "The zsh/sh command")),
+    spec(run_command, "Run a zsh command in the workspace folder. It can write only inside the workspace.", True,
+         command=("string", "The zsh command")),
 )}
 
 
@@ -206,11 +294,15 @@ async def ensure_model():
             await c.get(MODEL_URL + "/v1/models", timeout=3)
             print(f"Using the model server already running on port {args.model_port}")
             return
+    # Keep what the model has already read, so each step only reads what is new.
+    # Memory only: chats are not written to a disk cache.
+    env = {**os.environ, "APC_ENABLED": "1", "APC_DISK_ENABLED": "0", "APC_CHECKPOINT_ENTRIES": "8",
+           "APC_CHECKPOINT_INTERVAL_TOKENS": "512"}
     exe = shutil.which("mlx_vlm.server") or str(Path.home() / ".local/bin/mlx_vlm.server")
     log = open(ROOT / "model-server.log", "w")
     model_proc = await asyncio.create_subprocess_exec(
         exe, "--model", args.model, "--host", "127.0.0.1", "--port", str(args.model_port),
-        stdout=log, stderr=log, start_new_session=True)
+        stdout=log, stderr=log, start_new_session=True, env=env)
     print("Starting Glimmer (log: model-server.log)")
 
 
@@ -248,6 +340,9 @@ async def call_tool(req):
     b = await req.json()
     name, a = b["name"], b["arguments"]
     try:
+        if name in CHANGES:
+            out, uid = await asyncio.to_thread(change, name, a, b.get("seen"))
+            return JSONResponse({"ok": True, "output": out, "undo": uid})
         if name in BUILTIN:
             fn = BUILTIN[name][0]
             out = await fn(**a) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **a)
@@ -259,6 +354,24 @@ async def call_tool(req):
         return JSONResponse({"ok": True, "output": out})
     except Exception as e:
         return JSONResponse({"ok": False, "output": f"Error: {type(e).__name__}: {e}"})
+
+
+@api
+async def preview_tool(req):
+    b = await req.json()
+    try:
+        return JSONResponse(await asyncio.to_thread(preview, b["name"], b["arguments"]))
+    except Exception as e:
+        return JSONResponse({"ok": False, "output": f"Error: {type(e).__name__}: {e}"})
+
+
+@api
+async def undo(req):
+    try:
+        await asyncio.to_thread(undo_change, (await req.json())["id"])
+        return JSONResponse({"ok": True})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)})
 
 
 @api
@@ -340,6 +453,7 @@ async def lifespan(app):
         asyncio.get_running_loop().call_later(1, webbrowser.open, url)
     yield
     await asyncio.gather(*(s.close() for s in servers.values()))
+    shutil.rmtree(TMP, ignore_errors=True)
     if model_proc and model_proc.returncode is None:
         model_proc.terminate()
         try:
@@ -351,6 +465,7 @@ async def lifespan(app):
 app = Starlette(lifespan=lifespan, routes=[
     Route("/", index), Route("/api/tools", tools, methods=["GET", "POST"]),
     Route("/api/tool", call_tool, methods=["POST"]), Route("/api/chat", chat, methods=["POST"]),
+    Route("/api/preview", preview_tool, methods=["POST"]), Route("/api/undo", undo, methods=["POST"]),
     Route("/api/chats", chats), Route("/api/chats/{id}", one_chat, methods=["GET", "PUT", "DELETE"]),
 ], middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])])
 

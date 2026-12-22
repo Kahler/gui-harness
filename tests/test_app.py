@@ -1,0 +1,336 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pytest", "playwright", "mcp==2.4.*"]
+# ///
+"""Tests for the Glimmer harness. Each run uses a temporary copy of the app.
+
+  uv run tests/test_app.py           fast; a scripted stand-in plays the model
+  uv run tests/test_app.py --live    also checks the real model (loads about 18 GB)
+
+The browser tests use Google Chrome.
+"""
+import json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+LIVE = "GLIMMER_LIVE" in os.environ
+live = pytest.mark.skipif(not LIVE, reason="needs --live")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+# ---------- stand-in model: a user message "call NAME {json}" makes it call that tool ----------
+class FakeModel(BaseHTTPRequestHandler):
+    seen = []
+
+    def log_message(self, *a): pass
+
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeModel.seen.append(body)
+        self.send_response(200); self.end_headers()
+        last = body["messages"][-1]
+
+        def send(finish=None, **delta):
+            self.wfile.write(f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\n".encode())
+            self.wfile.flush()
+
+        try:
+            m = re.match(r"call (\w+) (.*)", last["content"], re.S) if last["role"] == "user" else None
+            if m:
+                send("tool_calls", tool_calls=[{"index": 0, "id": f"c{len(FakeModel.seen)}", "type": "function",
+                                                "function": {"name": m[1], "arguments": m[2]}}])
+            elif last["content"] == "slow":
+                for _ in range(200):
+                    send(content="word "); time.sleep(.05)
+                send("stop")
+            else:
+                send(content=f"DONE: {last['content']}"); send("stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+        except OSError:
+            pass  # the user pressed Stop
+
+
+class App:
+    def __init__(self, folder, model_port):
+        self.dir, self.work, self.port = folder, folder / "workspace", free_port()
+        for f in ("app.py", "index.html"):
+            shutil.copy(REPO / f, folder)
+        (folder / "srv.py").write_text(
+            'from mcp.server.mcpserver import MCPServer\ns = MCPServer("demo")\n@s.tool()\n'
+            'def shout(text: str) -> str:\n    "Shout"\n    return text.upper()\ns.run()\n')
+        (folder / "mcp.json").write_text(json.dumps({"mcpServers": {
+            "demo": {"command": sys.executable, "args": [str(folder / "srv.py")]}, "broken": {"command": "/nope"}}}))
+        self.log = open(folder / "app.log", "w")
+        self.proc = subprocess.Popen(["uv", "run", "app.py", "--no-browser", "--port", str(self.port),
+                                      "--model-port", str(model_port)], cwd=folder, stdout=self.log, stderr=self.log,
+                                     start_new_session=True)
+        self.url = f"http://127.0.0.1:{self.port}"
+        for _ in range(240):
+            try:
+                self.token = re.search(r"TOKEN='([^']+)'", self.req("/")[1])[1]
+                break
+            except OSError:
+                assert self.proc.poll() is None, (folder / "app.log").read_text()
+                time.sleep(.25)
+        for _ in range(120):
+            if all(g["status"] != "connecting" for g in self.get("/api/tools")["groups"]):
+                break
+            time.sleep(.25)
+
+    def req(self, path, body=None, headers=None, method=None):
+        r = urllib.request.Request(self.url + path, None if body is None else json.dumps(body).encode(),
+                                   headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=130) as x:
+                return x.status, x.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def get(self, path, body=None, method=None):
+        return json.loads(self.req(path, body, {"X-Token": self.token}, method)[1])
+
+    def tool(self, name, seen=None, **a):
+        return self.get("/api/tool", {"name": name, "arguments": a, "seen": seen})
+
+    def sh(self, command):
+        return self.tool("run_command", command=command)["output"]
+
+    def stop(self):
+        os.killpg(self.proc.pid, signal.SIGINT)
+        self.proc.wait(30)
+
+
+@pytest.fixture(scope="session")
+def app(tmp_path_factory):
+    model = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
+    model.daemon_threads = True
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    a = App(tmp_path_factory.mktemp("app"), model.server_port)
+    yield a
+    a.stop()
+
+
+# ---------- access ----------
+def test_refuses_strangers(app):
+    assert app.req("/api/tools")[0] == 403
+    assert app.req("/", headers={"Host": "evil.example"})[0] == 400
+    assert app.req("/api/chats/..%2Fmcp", headers={"X-Token": app.token})[0] in (400, 404)
+
+
+@pytest.mark.parametrize("path", ["../app.py", "/etc/hosts", "link/hosts"])
+def test_files_stay_in_workspace(app, path):
+    if not (app.work / "link").is_symlink():
+        (app.work / "link").symlink_to("/etc")
+    assert not app.tool("read_file", path=path)["ok"]
+    assert not app.tool("write_file", path=path + "x", content="x")["ok"]
+
+
+def test_chats(app):
+    app.get("/api/chats/test-1234", {"id": "test-1234", "title": "T", "msgs": []}, "PUT")
+    assert "test-1234" in [c["id"] for c in app.get("/api/chats")]
+    app.get("/api/chats/test-1234", method="DELETE")
+    assert "test-1234" not in [c["id"] for c in app.get("/api/chats")]
+
+
+def test_mcp(app):
+    g = {x["name"]: x["status"] for x in app.get("/api/tools")["groups"]}
+    assert g["demo"] == "connected" and g["broken"].startswith("error")
+    assert app.tool("demo__shout", text="hi")["output"] == "HI"
+
+
+# ---------- changes and undo ----------
+def test_create_and_undo(app):
+    r = app.tool("write_file", path="new/a.txt", content="one\n")
+    assert r["ok"] and app.tool("read_file", path="new/a.txt")["output"] == "one\n"
+    assert app.get("/api/undo", {"id": r["undo"]})["ok"] and not (app.work / "new/a.txt").exists()
+    assert not app.get("/api/undo", {"id": r["undo"]})["ok"]
+
+
+def test_edit_keeps_line_endings_and_undoes(app):
+    f = app.work / "crlf.txt"
+    f.write_bytes(b"one\r\ntwo\r\n")
+    p = app.get("/api/preview", {"name": "edit_file", "arguments": {"path": "crlf.txt", "old_text": "two", "new_text": "2"}})
+    assert "-two" in p["diff"] and "+2" in p["diff"] and p["exists"] and f.read_bytes() == b"one\r\ntwo\r\n"
+    r = app.tool("edit_file", seen=p["seen"], path="crlf.txt", old_text="two", new_text="2")
+    assert f.read_bytes() == b"one\r\n2\r\n"
+    assert app.get("/api/undo", {"id": r["undo"]})["ok"] and f.read_bytes() == b"one\r\ntwo\r\n"
+
+
+def test_undo_restores_binary(app):
+    f = app.work / "b.bin"
+    f.write_bytes(b"\xff\x00\xfe")
+    r = app.tool("write_file", path="b.bin", content="text")
+    assert app.get("/api/undo", {"id": r["undo"]})["ok"] and f.read_bytes() == b"\xff\x00\xfe"
+
+
+def test_newer_work_is_never_lost(app):
+    f = app.work / "n.txt"
+    f.write_text("v1")
+    a = {"path": "n.txt", "content": "v2"}
+    seen = app.get("/api/preview", {"name": "write_file", "arguments": a})["seen"]
+    f.write_text("mine")
+    assert not app.tool("write_file", seen=seen, **a)["ok"] and f.read_text() == "mine"
+    r = app.tool("write_file", **a)
+    f.write_text("mine again")
+    assert not app.get("/api/undo", {"id": r["undo"]})["ok"] and f.read_text() == "mine again"
+
+
+def test_bad_edit_refused(app):
+    (app.work / "d.txt").write_text("x x")
+    for old in ("x", "nope", ""):
+        assert not app.tool("edit_file", path="d.txt", old_text=old, new_text="y")["ok"]
+    assert not app.get("/api/undo", {"id": "../mcp"})["ok"]
+
+
+# ---------- command sandbox ----------
+def test_commands_work_in_workspace(app):
+    out = app.sh("echo hi > c.txt; cat c.txt; python3 -c 'import tempfile; tempfile.mkstemp(); print(6*7)'; git init -q r && echo git; exit 3")
+    assert all(x in out for x in ("hi", "42", "git", "[exit code 3]")), out
+
+
+def test_commands_cannot_write_elsewhere(app):
+    target = app.dir / "outside.txt"
+    home = Path.home() / f".glimmer-test-{os.getpid()}"
+    try:
+        for t in (target, home, app.dir / "app.py"):
+            assert "not permitted" in app.sh(f"echo '#x' >> '{t}'")
+        assert not target.exists() and not home.exists()
+    finally:
+        home.unlink(missing_ok=True)
+
+
+def test_commands_cannot_read_private_data(app):
+    assert "not permitted" in app.sh(f"cat '{app.dir}/mcp.json'")
+    assert "not permitted" in app.sh("ls ~/Library/Keychains")
+
+
+def test_commands_cannot_use_other_programs(app):
+    for c in ("open -a Calculator", "osascript -e 'return 1'", "launchctl list", "crontab -l"):
+        assert "not permitted" in app.sh(c), c
+    assert "[exit code 0]" not in app.sh(f"curl -s -m 5 {app.url}/")  # it can't approve its own requests
+
+
+# ---------- the page ----------
+@pytest.fixture(scope="session")
+def chrome():
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        b = p.chromium.launch(channel="chrome")
+        yield b
+        b.close()
+
+
+@pytest.fixture
+def page(app, chrome):
+    pg = chrome.new_page(viewport={"width": 1180, "height": 800})
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    pg.goto(app.url)
+    pg.get_by_role("button", name="Tools (6)").wait_for()
+    yield pg
+    shot = os.environ.get("GLIMMER_SHOTS")
+    if shot:
+        pg.screenshot(path=f"{shot}/{os.environ['PYTEST_CURRENT_TEST'].split('::')[1].split()[0]}.png")
+    pg.close()
+    assert not errors
+
+
+def say(pg, text):
+    pg.fill("#input", text)
+    pg.press("#input", "Enter")
+
+
+def test_page_diff_replace_undo(app, page):
+    f = app.work / "page.txt"
+    f.write_text("red\ngreen\nblue\n")
+    say(page, 'call write_file {"path": "page.txt", "content": "red\\nyellow\\nblue\\n"}')
+    page.get_by_text("This replaces a file that already exists.").wait_for()
+    assert page.locator(".diff .minus").inner_text() == "-green"
+    assert page.locator(".diff .plus").inner_text() == "+yellow"
+    assert "green" in f.read_text()
+    page.get_by_role("button", name="Allow", exact=True).click()
+    page.get_by_text("DONE: Updated page.txt").wait_for()
+    assert "yellow" in f.read_text()
+    page.reload()  # undo must still work later
+    page.locator(".row .open").first.click()
+    page.get_by_role("button", name="Undo").click()
+    page.get_by_text("Undone:").wait_for()
+    assert f.read_text() == "red\ngreen\nblue\n"
+    say(page, "hello")
+    page.get_by_text("DONE: hello").wait_for()
+    sent = json.dumps(FakeModel.seen[-1])
+    assert "The user later undid this change" in sent and "_diff" not in sent
+
+
+def test_page_deny(app, page):
+    say(page, 'call write_file {"path": "no.txt", "content": "x"}')
+    page.get_by_role("button", name="Don't allow").click()
+    page.get_by_text("DONE: The user did not allow this").wait_for()
+    assert not (app.work / "no.txt").exists()
+
+
+def test_page_bad_edit_skips_approval(page):
+    say(page, 'call edit_file {"path": "missing.txt", "old_text": "a", "new_text": "b"}')
+    page.get_by_text("DONE: Error: FileNotFoundError").wait_for()
+
+
+def test_page_stop(page):
+    say(page, "slow")
+    page.get_by_text("word word").wait_for()
+    page.get_by_role("button", name="Stop").click()
+    page.get_by_text("Stopped").wait_for()
+
+
+def test_page_never_renders_model_html(page):
+    say(page, "<img src=x onerror=alert(1)> [x](javascript:alert(1)) **bold**")
+    page.locator(".bot strong").wait_for()
+    assert page.locator(".bot img, .bot a").count() == 0
+
+
+# ---------- real model ----------
+@live
+def test_live_reuses_what_it_read(tmp_path):
+    a = App(tmp_path, free_port())
+    try:
+        spec = [{"type": "function", "function": {k: t[k] for k in ("name", "description", "parameters")}}
+                for g in a.get("/api/tools")["groups"] for t in g["tools"]]
+
+        def ask(msgs):
+            s = a.req("/api/chat", {"messages": msgs, "tools": spec, "max_tokens": 1500, "reasoning_effort": "low",
+                                    "temperature": 0}, {"X-Token": a.token})[1]
+            ev = [json.loads(x[6:]) for x in s.split("\n") if x.startswith("data: {")]
+            u = next(e for e in ev if e.get("usage"))
+            text = "".join((e["choices"][0]["delta"].get("content") or "") for e in ev if e.get("choices"))
+            row = (u["usage"]["prompt_tokens"], u["usage"]["prompt_tokens_details"]["cached_tokens"])
+            print(f"prompt {row[0]}, reused {row[1]}, read in {u['timings']['prompt_ms'] / 1000:.1f}s: {text[:60]!r}")
+            return row, text
+
+        s = {"role": "system", "content": "You are helpful."}
+        h = [s, {"role": "user", "content": "The code word is PLUMBUS. Just say ok."}]
+        _, t = ask(h)
+        (n, reused), t = ask(h + [{"role": "assistant", "content": t}, {"role": "user", "content": "What is the code word?"}])
+        assert reused > n * .8 and "PLUMBUS" in t.upper()
+        (n, reused), t = ask([s, {"role": "user", "content": "Name one fruit. Reply with one word."}])
+        print(f"new chat reused {reused} of {n}")
+        assert reused > n * .8 and t and "PLUMBUS" not in t.upper()
+    finally:
+        a.stop()
+
+
+if __name__ == "__main__":
+    extra = [x for x in sys.argv[1:] if x != "--live"]
+    if len(extra) != len(sys.argv) - 1:
+        os.environ["GLIMMER_LIVE"] = "1"
+    sys.exit(pytest.main([__file__, "-q", "-p", "no:cacheprovider", *extra]))
