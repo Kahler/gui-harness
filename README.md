@@ -2,8 +2,8 @@
 
 A local chat and agent app for Muse Glimmer 1.5 on Apple Silicon.
 
-    uv run app.py                              # opens http://127.0.0.1:8765
-    uv run app.py --workspace ~/some/project   # let it work in another folder
+    ./run_ai                                   # opens http://127.0.0.1:8765
+    ./run_ai --workspace ~/some/project        # let it work in another folder
 
 Needs `mlx_vlm.server` (`uv tool install mlx-vlm`).
 

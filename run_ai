@@ -1,0 +1,10 @@
+#!/bin/bash
+# Starts Glimmer. Options are passed on, e.g. ./run_ai --workspace ~/some/project
+cd "$(dirname "$0")" || exit 1
+
+if [ $# -eq 0 ] && curl -s -o /dev/null -m 2 http://127.0.0.1:8765/; then
+  echo "Glimmer is already running. Opening it."
+  exec open http://127.0.0.1:8765
+fi
+
+exec uv run app.py "$@"
