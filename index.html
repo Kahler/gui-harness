@@ -49,7 +49,26 @@ details{color:var(--dim);font-size:14px;margin-bottom:8px}summary{cursor:pointer
 .tool{border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:var(--card)}
 .tool.ask{border-color:var(--warn)}
 .tool pre{background:var(--bg);margin-top:8px;max-height:260px;white-space:pre-wrap;overflow-wrap:anywhere}
-.diff span{display:block;padding:0 6px;min-height:1.5em}.diff .plus{background:light-dark(#d9f2e3,#173d2b)}.diff .minus{background:light-dark(#fbe0dd,#4a2320)}.diff .hunk{color:var(--dim)}
+.thead{display:flex;align-items:center;gap:9px;min-width:0}
+.verb{color:var(--dim);white-space:nowrap}.ask .verb{color:var(--warn);font-weight:600}
+.fname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dir{color:var(--dim)}
+.chip{font-size:12px;line-height:1.5;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}.chip.warn{color:var(--warn);border-color:currentColor}
+.count{margin-left:auto;font:600 13px ui-monospace,Menlo,monospace;white-space:nowrap}.add{color:light-dark(#17713f,#6fd49a)}.sub{color:var(--bad)}
+.small{font-size:13px;padding:2px 10px}
+.tool .note{margin-top:8px}.tool .term{white-space:pre-wrap}.tool .term::before{content:'$ ';color:var(--accent);font-weight:700}
+.diffbox{margin-top:10px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--bg)}
+.diff{overflow:auto;max-height:380px}.diff.big{max-height:none}
+.grid{min-width:max-content;padding:4px 0;font:12.5px/1.6 ui-monospace,Menlo,monospace}
+.ln{display:flex;--row:var(--bg)}.ln code{font:inherit;white-space:pre;padding:0 16px 0 8px;tab-size:4}
+.num{position:sticky;left:0;display:flex;background:var(--row);color:var(--dim);user-select:none;border-right:1px solid var(--line)}
+.num::before,.num::after{text-align:right;padding-right:8px;min-width:42px}
+.num::before{content:attr(data-o)}.num::after{content:attr(data-n) ' ' attr(data-s);min-width:58px;white-space:pre}
+.fresh .num::before{display:none}.fresh .num::after{content:attr(data-n);min-width:46px}
+.plus{--row:light-dark(#e2f5e9,#16301f)}.minus{--row:light-dark(#fdeae8,#3a1f1d)}.fresh .plus{--row:var(--bg)}
+.ln{background:var(--row)}.plus .hit{background:light-dark(#a9e2bf,#2b6a44);border-radius:3px}.minus .hit{background:light-dark(#f8bdb7,#7d3631);border-radius:3px}
+.skip{padding:3px 14px;color:var(--dim);background:var(--panel);font-size:12px}
+.more{display:block;width:100%;border:0;border-top:1px solid var(--line);border-radius:0;background:var(--panel);font-size:13px}
+.diff .k{color:light-dark(#8a2f8f,#d79be0)}.diff .s{color:light-dark(#8a4b00,#e5b472)}.diff .n{color:light-dark(#0b5cad,#83b9f5)}.diff .f{color:light-dark(#0b6275,#7fd0de)}.diff .c{color:light-dark(#5a6a64,#8fa199);font-style:italic}
 .tool details{margin:6px 0 0}
 .acts{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 .err{color:var(--bad)}.note{color:var(--warn);font-size:14px}
@@ -178,33 +197,110 @@ function readDraft(raw,tokens){
   const body=(c<0?rest.replace(/<atem:parameter name="([^"]*)">/g,'$1: ').replace(/<\/atem:parameter>/g,''):rest.slice(c+tag.length)).replace(/(<\/?(atem[^>]*)?>?\s*)+$/,'').replace(/^\n/,'');
   return {verb:{write_file:'Writing',edit_file:'Editing'}[m[1]]||'Preparing',what:path||{write_file:'a file',edit_file:'a file'}[m[1]]||m[1],tokens,body};
 }
+const FILE_TOOLS={write_file:1,edit_file:1};
 function drawTool(m){
-  const d=el('div','tool'+(m._state==='ask'?' ask':''));
-  const label={ask:'Glimmer wants to use',run:'Running',done:'Used',fail:'Failed',denied:'Not allowed',undone:'Undone:'}[m._state]||'Used';
-  const h=el('div','',label+' '); h.append(el('strong','',m.name)); d.append(h);
-  const a=m._args||{}, keys=Object.keys(a);
-  const text=keys.map(k=>`${k}: ${typeof a[k]==='string'?a[k]:JSON.stringify(a[k],null,1)}`).join('\n');
-  if(m._state==='ask'){
-    if(m._exists&&m.name==='write_file')d.append(el('div','note','This replaces a file that already exists.'));
-    if(m._diff!=null)d.append(el('div','meta',a.path),drawDiff(m._diff));else if(text)d.append(el('pre','',text));
-    if(m.name==='run_command')d.append(el('div','note','Can change files only in the workspace, but can use the internet and read most of your files. Undo does not cover commands.'));
+  const st=m._state||'done',a=m._args||{},ask=st==='ask',d=el('div','tool'+(ask?' ask':''));
+  const isFile=FILE_TOOLS[m.name]&&m._diff!=null,isCmd=m.name==='run_command'&&typeof a.command==='string';
+  const head=el('div','thead');d.append(head);
+  const chip=(t,c)=>head.append(el('span','chip '+(c||''),t));
+  const box=ask?d:el('details'); let view;
+  if(isFile){
+    const cut=a.path.lastIndexOf('/')+1,k=!m._exists?0:m.name==='edit_file'?1:2;
+    head.append(el('span','verb',{ask:['Create','Edit','Replace'],run:['Creating','Editing','Replacing'],done:['Created','Edited','Replaced']}[st]?.[k]||{fail:'Failed',denied:'Not allowed',undone:'Undone'}[st]));
+    const f=el('span','fname');if(cut)f.append(el('span','dir',a.path.slice(0,cut)));f.append(el('strong','',a.path.slice(cut)));f.title=a.path;head.append(f);
+    if(ask&&k!==1)chip(k?'Whole file':'New file',k?'warn':'');
+    const c=diffCount(m._diff),n=el('span','count');n.append(el('span','add','+'+c.add));if(!(k===0))n.append(' ',el('span','sub','−'+c.sub));head.append(n);
+    view=drawDiff(m._diff,a.path,k===0);
+  }else if(isCmd){
+    head.append(el('span','verb',{ask:'Run command',run:'Running',done:'Ran',fail:'Failed',denied:'Not allowed'}[st]||'Ran'));
+    if(!ask)head.append(el('code','fname',a.command.split('\n')[0]));
+    const x=(m.content||'').match(/\[exit code (-?\d+)\]$/)?.[1];if(x&&x!=='0')chip('exit code '+x,'warn');
+    view=el('pre','term',a.command);
+  }else{
+    head.append(el('span','verb',{ask:'Glimmer wants to use',run:'Running',fail:'Failed',denied:'Not allowed'}[st]||'Used'),el('strong','fname',m.name.replace('__',' › ')));
+    const t=Object.entries(a).map(([k,v])=>`${k}: ${typeof v==='string'?v:JSON.stringify(v,null,1)}`).join('\n');
+    view=t?el('pre','',t):null;
+  }
+  if(!ask)box.append(el('summary','',isFile?'Show changes':isCmd?'Show output':'Details'));
+  if(view)box.append(view);
+  if(ask){
+    if(isCmd)d.append(el('div','note','Can change files only in the workspace, but can use the internet and read most of your files. Undo does not cover commands.'));
     const acts=el('div','acts');
     acts.append(btn('Allow','main',()=>m._answer('yes')));
     if(!m._once)acts.append(btn('Always allow until reload','',()=>m._answer('always')));
     acts.append(btn("Don't allow",'',()=>m._answer('no')));d.append(acts);
-  }else{
-    const t=el('details');t.append(el('summary','','Details'));
-    if(m._diff!=null)t.append(el('div','meta',a.path),drawDiff(m._diff));else if(text)t.append(el('pre','',text));
-    if(m.content)t.append(el('pre','',m.content));d.append(t);
-    if(m._undo){const acts=el('div','acts');acts.append(btn('Undo','',()=>undo(m)));d.append(acts)}
-    if(m._undoErr)d.append(el('div','err',m._undoErr));
+    return d;
   }
+  if(m.content&&!(isFile&&st==='done'))box.append(el('pre',isCmd?'':'',m.content));
+  if(view||m.content)d.append(box);
+  if(m._undo)head.append(btn('Undo','small',()=>undo(m)));
+  if(m._undoErr)d.append(el('div','err',m._undoErr));
   return d;
 }
-function drawDiff(s){
-  const p=el('pre','diff');
-  for(const l of s?s.split('\n'):['(no changes)'])p.append(el('span',{'+':'plus','-':'minus','@':'hunk'}[l[0]]||'',l));
-  return p;
+
+// ---- diffs ----
+function diffRows(s){
+  let o=0,n=0;const rows=[];
+  for(const l of s?s.split('\n'):[]){
+    const h=l.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if(h){const start=h[2]==='0'?+h[1]+1:+h[1];if(start>o+(o?0:1))rows.push({k:'gap',text:`${start-(o||1)} unchanged lines`});o=start;n=h[4]==='0'?+h[3]+1:+h[3]}
+    else if(l[0]==='+')rows.push({k:'plus',n:n++,text:l.slice(1)});
+    else if(l[0]==='-')rows.push({k:'minus',o:o++,text:l.slice(1)});
+    else if(l[0]==='(')rows.push({k:'gap',text:l.slice(1,-1)});
+    else rows.push({k:'same',o:o++,n:n++,text:l.slice(1)});
+  }
+  // Pair removed lines with the added lines that follow, and mark the part that differs.
+  for(let i=0;i<rows.length;i++){
+    if(rows[i].k!=='minus')continue;
+    let a=i;while(rows[a]?.k==='minus')a++;let b=a;while(rows[b]?.k==='plus')b++;
+    if(a-i===b-a)for(let x=0;x<a-i;x++){
+      const p=rows[i+x],q=rows[a+x],s=p.text,t=q.text;let l=0,r=0;
+      while(l<s.length&&l<t.length&&s[l]===t[l])l++;
+      while(r<s.length-l&&r<t.length-l&&s[s.length-1-r]===t[t.length-1-r])r++;
+      if(s.slice(0,l).trim()||s.slice(s.length-r).trim()){p.hit=[l,s.length-r];q.hit=[l,t.length-r]}
+    }
+    i=b-1;
+  }
+  return rows;
+}
+const diffCount=s=>{const r=diffRows(s);return{add:r.filter(x=>x.k==='plus').length,sub:r.filter(x=>x.k==='minus').length}};
+const WORDS=new Set('abstract and as async await break case catch class const continue def default del delete do elif else enum except export extends extern false False finally fn for from func function global if impl import in instanceof interface is lambda let match mod mut new nil None nonlocal not null of or package pass private protected pub public raise return self static struct super switch this throw true True try type typeof undefined use var void while with yield'.split(' '));
+function colour(text,path){
+  const ext=path.split('.').pop().toLowerCase();
+  if(/^(md|txt|csv|log)$/.test(ext)||!path.includes('.')||text.length>2000)return [[text,'']];
+  const hash=/^(py|sh|zsh|rb|ya?ml|toml|r)$/.test(ext),mark=/^(html?|xml|svg|vue)$/.test(ext);
+  const re=new RegExp([hash?'(#.*$)':mark?'(<!--.*?(?:-->|$)|(?:^|\\s)//.*$|/\\*.*?(?:\\*/|$))':ext==='css'||ext==='json'?'(/\\*.*?(?:\\*/|$))':'(//.*$|/\\*.*?(?:\\*/|$)|^\\s*\\*\\s.*$)',
+    '("(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|`(?:\\\\.|[^`\\\\])*`)',mark?'(</?[a-zA-Z][\\w-]*|/?>)':'($^)','(\\b0[xXbBoO][\\da-fA-F_]+\\b|\\b\\d[\\d_.]*(?:e-?\\d+|px|rem|em|vh|vw|ms|s|deg)?\\b|#[0-9a-fA-F]{3,8}\\b)','([A-Za-z_$][\\w$]*)'].join('|'),'g');
+  const out=[];let at=0;
+  for(const m of text.matchAll(re)){
+    const c=m[1]?'c':m[2]?'s':m[3]?'k':m[4]?'n':WORDS.has(m[5])?'k':text[m.index+m[0].length]==='('?'f':'';
+    if(!c)continue;
+    if(m.index>at)out.push([text.slice(at,m.index),'']);out.push([m[0],c]);at=m.index+m[0].length;
+  }
+  if(at<text.length)out.push([text.slice(at),'']);
+  return out;
+}
+function drawDiff(s,path,fresh){
+  const w=el('div','diffbox'),p=el('div','diff'+(fresh?' fresh':'')),rows=diffRows(s);
+  p.tabIndex=0;p.setAttribute('role','region');p.setAttribute('aria-label','Changes to '+path);
+  const grid=el('div','grid');p.append(grid);
+  if(!rows.length)grid.append(el('div','skip','No changes'));
+  for(const r of rows){
+    if(r.k==='gap'){grid.append(el('div','skip',r.text));continue}
+    const l=el('div','ln '+r.k),num=el('span','num'),c=el('code');
+    if(!fresh)num.dataset.o=r.o??'';num.dataset.n=r.n??'';num.dataset.s={plus:'+',minus:'−'}[r.k]||'';
+    let at=0;
+    for(const [t,cls] of colour(r.text,path)){
+      const [x,y]=r.hit||[0,0],cuts=[0,x-at,y-at,t.length].map(v=>Math.min(Math.max(v,0),t.length));
+      for(let i=0;i<3;i++)if(cuts[i+1]>cuts[i])c.append(el('span',[cls,i===1&&'hit'].filter(Boolean).join(' '),t.slice(cuts[i],cuts[i+1])));
+      at+=t.length;
+    }
+    if(!r.text)c.append('\n');
+    l.append(num,c);grid.append(l);
+  }
+  w.append(p);
+  if(rows.length>18){const b=btn(`Show all ${rows.length} lines`,'more',()=>{const big=p.classList.toggle('big');b.textContent=big?'Show less':`Show all ${rows.length} lines`});w.append(b)}
+  return w;
 }
 async function undo(m){
   if(run)return;
@@ -218,9 +314,15 @@ function draw(){
   for(const m of chat.msgs)box.append(m._el=drawMsg(m));
   bottom(true);
 }
-const redraw=m=>{const n=drawMsg(m);m._el?.replaceWith(n);m._el=n;bottom()};
+const redraw=m=>{
+  const near=nearEnd(),n=drawMsg(m);m._el?.replaceWith(n);m._el=n;
+  // An approval must never wait out of sight, however tall its card is.
+  if(m._state==='ask')n.scrollIntoView({block:'end'});
+  bottom(near||m._state==='ask');
+};
 function add(m){if(!chat.msgs.length)$('msgs').replaceChildren();chat.msgs.push(m);$('msgs').append(m._el=drawMsg(m));bottom()}
-function bottom(force){const t=$('thread');if(force||t.scrollHeight-t.scrollTop-t.clientHeight<160)t.scrollTop=t.scrollHeight}
+const nearEnd=()=>{const t=$('thread');return t.scrollHeight-t.scrollTop-t.clientHeight<160};
+function bottom(force){const t=$('thread');if(force||nearEnd())t.scrollTop=t.scrollHeight}
 function drawList(){
   $('list').replaceChildren(...list.map(c=>{
     const r=el('div','row'+(c.id===chat.id?' on':''));

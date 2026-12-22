@@ -301,9 +301,10 @@ def test_page_diff_replace_undo(app, page):
     f = app.work / "page.txt"
     f.write_text("red\ngreen\nblue\n")
     say(page, 'call write_file {"path": "page.txt", "content": "red\\nyellow\\nblue\\n"}')
-    page.get_by_text("This replaces a file that already exists.").wait_for()
-    assert page.locator(".diff .minus").inner_text() == "-green"
-    assert page.locator(".diff .plus").inner_text() == "+yellow"
+    page.get_by_text("Whole file").wait_for()
+    assert page.locator(".diff .minus").inner_text().strip() == "green"
+    assert page.locator(".diff .plus").inner_text().strip() == "yellow"
+    assert page.locator(".count").inner_text() == "+1 −1"
     assert "green" in f.read_text()
     page.get_by_role("button", name="Allow", exact=True).click()
     page.get_by_text("DONE: Updated page.txt").wait_for()
@@ -311,12 +312,31 @@ def test_page_diff_replace_undo(app, page):
     page.reload()  # undo must still work later
     page.locator(".row .open").first.click()
     page.get_by_role("button", name="Undo").click()
-    page.get_by_text("Undone:").wait_for()
+    page.get_by_text("Undone", exact=True).wait_for()
     assert f.read_text() == "red\ngreen\nblue\n"
     say(page, "hello")
     page.get_by_text("DONE: hello").wait_for()
     sent = json.dumps(FakeModel.seen[-1])
     assert "The user later undid this change" in sent and "_diff" not in sent
+
+
+def test_page_diff_details(app, page):
+    (app.work / "src").mkdir(exist_ok=True)
+    lines = [f"let v{i} = {i};" for i in range(1, 61)]
+    (app.work / "src/a.js").write_text("\n".join(lines) + "\n")
+    new = lines[:29] + ["let v30 = <img src=x onerror=alert(1)>;"] + lines[30:]
+    say(page, "call write_file " + json.dumps({"path": "src/a.js", "content": "\n".join(new) + "\n"}))
+    minus, plus = page.locator(".diff .minus"), page.locator(".diff .plus")
+    minus.wait_for()
+    assert minus.locator(".num").get_attribute("data-o") == "30" == plus.locator(".num").get_attribute("data-n")
+    assert "".join(minus.locator(".hit").all_inner_texts()) == "30"
+    assert "".join(plus.locator(".hit").all_inner_texts()) == "<img src=x onerror=alert(1)>"
+    assert page.locator(".diff img").count() == 0
+    allow = page.get_by_role("button", name="Allow", exact=True).bounding_box()
+    assert allow["y"] + allow["height"] < page.locator("#box").bounding_box()["y"]  # visible without scrolling
+    assert page.locator(".skip").all_inner_texts() == ["26 unchanged lines"]
+    page.get_by_role("button", name="Don't allow").click()
+    page.get_by_text("DONE:").wait_for()
 
 
 def test_page_deny(app, page):
@@ -365,7 +385,7 @@ def test_page_shows_file_while_it_is_written(page):
     body = page.locator(".draft pre")
     page.get_by_text("line5", exact=False).first.wait_for()
     assert body.inner_text().startswith('let dice = "🎲";') and "<b>line1</b>" in body.inner_text()
-    page.get_by_text("Glimmer wants to use").wait_for()  # the real tool call replaces the preview
+    page.get_by_text("New file").wait_for()  # the real tool call replaces the preview
     assert page.locator(".draft").count() == 0
     page.get_by_role("button", name="Don't allow").click()
     page.get_by_text("DONE:").wait_for()

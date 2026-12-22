@@ -97,8 +97,8 @@ def preview(name, a):
         lines = list(difflib.unified_diff(old, after.decode().splitlines(), lineterm="", n=3))[2:]
     except UnicodeDecodeError:
         lines = ["(the current file is not text)"]
-    if len(lines) > 600:
-        lines = lines[:600] + [f"({len(lines) - 600} more lines not shown)"]
+    if len(lines) > 4000:
+        lines = lines[:4000] + [f"({len(lines) - 4000} more lines not shown)"]
     return {"ok": True, "exists": before is not None, "seen": digest(before), "diff": "\n".join(lines)}
 
 
