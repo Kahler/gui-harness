@@ -1,0 +1,9 @@
+# personal data and generated files
+chats/
+workspace/
+undo/
+*.log
+__pycache__/
+.DS_Store
+# may contain access tokens for MCP servers
+mcp.json
