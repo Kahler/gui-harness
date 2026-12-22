@@ -16,5 +16,5 @@ Needs `mlx_vlm.server` (`uv tool install mlx-vlm`).
 
 ## Tests
 
-    uv run tests/test_app.py          # about 10 seconds, no model needed; uses Google Chrome
+    uv run tests/test_app.py          # under a minute, no model needed; uses Google Chrome
     uv run tests/test_app.py --live   # also checks the real model

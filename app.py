@@ -3,7 +3,7 @@
 # dependencies = ["starlette>=1.0,<2", "uvicorn", "httpx", "mcp==2.4.*"]
 # ///
 """Local GUI harness for Muse Glimmer. Start with: uv run app.py"""
-import argparse, asyncio, base64, contextlib, difflib, hashlib, inspect, json, os, re, secrets, shutil, signal, tempfile, webbrowser
+import argparse, asyncio, atexit, base64, contextlib, difflib, hashlib, inspect, json, os, re, secrets, shutil, signal, tempfile, webbrowser
 from pathlib import Path
 
 import httpx, uvicorn
@@ -469,5 +469,16 @@ app = Starlette(lifespan=lifespan, routes=[
     Route("/api/chats", chats), Route("/api/chats/{id}", one_chat, methods=["GET", "PUT", "DELETE"]),
 ], middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])])
 
+def stop_leftovers():
+    """Runs on every exit. A second Ctrl+C skips the normal shutdown, which would leave Glimmer in memory."""
+    if model_proc and model_proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(model_proc.pid, signal.SIGTERM)
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
 if __name__ == "__main__":
+    atexit.register(stop_leftovers)
+    # Closing the terminal window should quit properly too.
+    signal.signal(signal.SIGHUP, lambda *_: os.kill(os.getpid(), signal.SIGTERM))
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning", timeout_graceful_shutdown=3)

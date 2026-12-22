@@ -221,6 +221,32 @@ def test_commands_cannot_use_other_programs(app):
     assert "[exit code 0]" not in app.sh(f"curl -s -m 5 {app.url}/")  # it can't approve its own requests
 
 
+# ---------- quitting ----------
+@pytest.mark.parametrize("signals", [["SIGINT"], ["SIGINT", "SIGINT", "SIGINT"], ["SIGTERM"], ["SIGHUP"]], ids="-".join)
+def test_quitting_always_stops_the_model(tmp_path, monkeypatch, signals):
+    """Ctrl+C, impatient Ctrl+C, kill, and closing the terminal window."""
+    (tmp_path / "bin").mkdir()
+    exe = tmp_path / "bin/mlx_vlm.server"
+    exe.write_text(f"#!/bin/sh\necho $$ > '{tmp_path}/pid'\nexec sleep 300\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{exe.parent}:{os.environ['PATH']}")
+    a = App(tmp_path, free_port())
+    pid = int((tmp_path / "pid").read_text())
+    os.kill(pid, 0)
+    for s in signals:
+        os.killpg(a.proc.pid, getattr(signal, s))
+        time.sleep(.05)
+    a.proc.wait(30)
+    try:
+        for _ in range(50):
+            os.kill(pid, 0)
+            time.sleep(.1)
+    except ProcessLookupError:
+        return
+    os.kill(pid, signal.SIGKILL)
+    pytest.fail("the model server was left running")
+
+
 # ---------- the page ----------
 @pytest.fixture(scope="session")
 def chrome():
