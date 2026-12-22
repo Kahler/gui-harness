@@ -54,6 +54,10 @@ class FakeModel(BaseHTTPRequestHandler):
                 for _ in range(200):
                     send(content="word "); time.sleep(.05)
                 send("stop")
+            elif last["content"] == "think":
+                for i in range(120):
+                    send(reasoning_content=f"step{i} "); time.sleep(.03)
+                send(content="Finished"); send("stop")
             else:
                 send(content=f"DONE: {last['content']}"); send("stop")
             self.wfile.write(b"data: [DONE]\n\n")
@@ -317,6 +321,26 @@ def test_page_stop(page):
     page.get_by_text("word word").wait_for()
     page.get_by_role("button", name="Stop").click()
     page.get_by_text("Stopped").wait_for()
+
+
+def test_page_thinking_opens_while_running(page):
+    def slow_click():  # a real click takes a moment, during which new words arrive
+        page.locator(".bot summary").hover()
+        page.mouse.down(); page.wait_for_timeout(150); page.mouse.up()
+
+    say(page, "think")
+    page.get_by_text("Thinking…").wait_for()
+    slow_click()
+    think = page.locator(".think")
+    think.wait_for(state="visible", timeout=1000)
+    before = think.inner_text()
+    page.wait_for_timeout(300)
+    assert len(think.inner_text()) > len(before)
+    slow_click()
+    think.wait_for(state="hidden", timeout=1000)
+    slow_click()
+    page.get_by_text("Finished").wait_for()
+    assert think.is_visible() and "step119" in think.inner_text()
 
 
 def test_page_never_renders_model_html(page):

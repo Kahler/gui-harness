@@ -144,8 +144,16 @@ function drawMsg(m){
   const d=el('div','bot'); fillBot(d,m); return d;
 }
 function fillBot(d,m){
-  const open=d.querySelector('details')?.open; d.replaceChildren();
-  if(m._think){const t=el('details');t.open=!!open;t.append(el('summary','',m._live&&!m.content?'Thinking…':'Thinking'),el('div','think',m._think));d.append(t)}
+  // Keep the same Thinking element while text streams in; replacing it would swallow clicks.
+  let t=d.querySelector(':scope>details');
+  if(m._think&&!t){t=el('details');t.append(el('summary'),el('div','think'));d.prepend(t)}
+  if(t){
+    const [title,body]=t.children,label=m._live&&!m.content?'Thinking…':'Thinking';
+    if(title.textContent!==label)title.textContent=label;
+    if(!body.firstChild)body.append('');
+    body.firstChild.appendData(m._think.slice(body.firstChild.length));
+  }
+  while(d.lastChild&&d.lastChild!==t)d.lastChild.remove();
   if(m.content){const c=el('div');c.innerHTML=markdown(m.content);d.append(c)}
   if(m._live&&!m._think&&!m.content)d.append(el('div','meta',m._status||'Reading…'));
   if(m._error)d.append(el('div','err',m._error));
