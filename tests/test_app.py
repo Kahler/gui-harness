@@ -54,6 +54,21 @@ class FakeModel(BaseHTTPRequestHandler):
                 for _ in range(200):
                     send(content="word "); time.sleep(.05)
                 send("stop")
+            elif last["content"] in ("draft", "draft cut"):
+                assert body["logprobs"] is True
+                raw = ('<atem:function_calls>\n<atem:invoke name="write_file">\n<atem:parameter name="path">game.js'
+                       '</atem:parameter>\n<atem:parameter name="content">let dice = "🎲";\n'
+                       + "".join(f"<b>line{i}</b>\n" for i in range(40))).encode()
+                send(reasoning_content="planning")
+                for i in range(0, len(raw), 5):  # splits the emoji across chunks, as the real server does
+                    c = {"delta": {"content": None}, "logprobs": {"content": [{"token": "?", "bytes": list(raw[i:i + 5])}]}}
+                    self.wfile.write(f"data: {json.dumps({'choices': [c]})}\n\n".encode()); self.wfile.flush()
+                    time.sleep(.015)
+                if last["content"] == "draft cut":
+                    send("length")
+                else:
+                    send("tool_calls", tool_calls=[{"index": 0, "id": "d1", "type": "function", "function": {
+                        "name": "write_file", "arguments": json.dumps({"path": "game.js", "content": "let x"})}}])
             elif last["content"] == "think":
                 for i in range(120):
                     send(reasoning_content=f"step{i} "); time.sleep(.03)
@@ -341,6 +356,37 @@ def test_page_thinking_opens_while_running(page):
     slow_click()
     page.get_by_text("Finished").wait_for()
     assert think.is_visible() and "step119" in think.inner_text()
+
+
+def test_page_shows_file_while_it_is_written(page):
+    say(page, "draft")
+    page.get_by_text(re.compile(r"Writing game\.js… \d+ tokens")).wait_for()
+    page.locator(".draft summary").click()
+    body = page.locator(".draft pre")
+    page.get_by_text("line5", exact=False).first.wait_for()
+    assert body.inner_text().startswith('let dice = "🎲";') and "<b>line1</b>" in body.inner_text()
+    page.get_by_text("Glimmer wants to use").wait_for()  # the real tool call replaces the preview
+    assert page.locator(".draft").count() == 0
+    page.get_by_role("button", name="Don't allow").click()
+    page.get_by_text("DONE:").wait_for()
+
+
+def test_page_explains_a_cut_off_file(app, page):
+    say(page, "draft cut")
+    page.get_by_text("Reached the length limit while writing game.js. Nothing was saved.").wait_for()
+    page.get_by_text("Unfinished: game.js").click()
+    assert "line39" in page.locator(".draft pre").inner_text() and not (app.work / "game.js").exists()
+    say(page, "hello")
+    page.get_by_text("DONE: hello").wait_for()
+    sent = json.dumps(FakeModel.seen[-1])
+    assert "while writing game.js" in sent and "line39" not in sent
+
+
+def test_page_stop_while_writing(page):
+    say(page, "draft")
+    page.get_by_text(re.compile("Writing game")).wait_for()
+    page.get_by_role("button", name="Stop").click()
+    page.get_by_text("Stopped while writing game.js. Nothing was saved.").wait_for()
 
 
 def test_page_never_renders_model_html(page):
