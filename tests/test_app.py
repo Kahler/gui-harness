@@ -292,6 +292,11 @@ def page(app, chrome):
     assert not errors
 
 
+def open_chat(pg):
+    pg.get_by_role("button", name="Chats").click()
+    pg.locator(".row .open").first.click()
+
+
 def say(pg, text):
     pg.fill("#input", text)
     pg.press("#input", "Enter")
@@ -310,7 +315,7 @@ def test_page_diff_replace_undo(app, page):
     page.get_by_text("DONE: Updated page.txt").wait_for()
     assert "yellow" in f.read_text()
     page.reload()  # undo must still work later
-    page.locator(".row .open").first.click()
+    open_chat(page)
     page.get_by_role("button", name="Undo").click()
     page.get_by_text("Undone", exact=True).wait_for()
     assert f.read_text() == "red\ngreen\nblue\n"
@@ -337,6 +342,23 @@ def test_page_diff_details(app, page):
     assert page.locator(".skip").all_inner_texts() == ["26 unchanged lines"]
     page.get_by_role("button", name="Don't allow").click()
     page.get_by_text("DONE:").wait_for()
+
+
+def test_page_chat_menu(page):
+    say(page, "menu check")
+    page.get_by_text("DONE: menu check").wait_for()
+    assert page.locator("#titleText").inner_text() == "menu check"
+    page.get_by_role("button", name="New chat").click()
+    assert page.locator("#titleText").inner_text() == "New chat"
+    page.set_viewport_size({"width": 390, "height": 700})  # must also work in a narrow window
+    open_chat(page)
+    page.get_by_text("DONE: menu check").wait_for()
+    assert not page.locator("#menu").is_visible()
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    page.get_by_role("button", name="Chats").click()
+    page.once("dialog", lambda d: d.accept())
+    page.get_by_role("button", name="Delete menu check").first.click()
+    page.get_by_text("What are we working on?").wait_for()
 
 
 def test_page_deny(app, page):
