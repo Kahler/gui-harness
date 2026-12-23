@@ -28,7 +28,7 @@ def free_port():
 
 # ---------- stand-in model: a user message "call NAME {json}" makes it call that tool ----------
 class FakeModel(BaseHTTPRequestHandler):
-    seen, web = [], []
+    seen, web, titles = [], [], []
 
     def log_message(self, *a): pass
 
@@ -39,7 +39,8 @@ class FakeModel(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path in ("/search", "/extract"):
             return self.tavily(body)
-        FakeModel.seen.append(body)
+        title = body["messages"][0]["content"].startswith("Write a title")
+        (FakeModel.titles if title else FakeModel.seen).append(body)
         self.send_response(200); self.end_headers()
         last = body["messages"][-1]
 
@@ -48,6 +49,12 @@ class FakeModel(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
+            if title:
+                slow = "slowly" in last["content"]
+                for i in range(40 if slow else 1):
+                    send(reasoning_content="hm"); time.sleep(.05)
+                send(content='"Dice Game '); send(content='Rules."\n'); send("stop")
+                return
             m = re.match(r"call (\w+) (.*)", last["content"], re.S) if last["role"] == "user" else None
             if m:
                 send("tool_calls", tool_calls=[{"index": 0, "id": f"c{len(FakeModel.seen)}", "type": "function",
@@ -416,6 +423,63 @@ def test_page_chat_menu(page):
     page.once("dialog", lambda d: d.accept())
     page.get_by_role("button", name="Delete menu check").first.click()
     page.get_by_text("What are we working on?").wait_for()
+
+
+def wait_title(pg, text):
+    pg.wait_for_function("t => document.querySelector('#titleText').textContent === t", arg=text, timeout=8000)
+
+
+def test_page_names_the_chat(app, page):
+    say(page, "explain the dice game rules")
+    wait_title(page, "Dice Game Rules")
+    sent = FakeModel.titles[-1]
+    assert "tools" not in sent and "DONE: explain the dice" in sent["messages"][1]["content"]
+    n = len(FakeModel.titles)
+    say(page, "and one more question")
+    page.get_by_text("DONE: and one more question").wait_for()
+    page.wait_for_timeout(500)
+    assert len(FakeModel.titles) == n  # named once only
+    page.reload()
+    page.get_by_role("button", name="Chats").click()
+    assert page.locator(".row .open").first.inner_text() == "Dice Game Rules"
+
+
+def test_page_naming_never_gets_in_the_way(app, page):
+    say(page, "hi")
+    page.get_by_text("DONE: hi").wait_for()
+    n = len(FakeModel.titles)
+    page.wait_for_timeout(300)
+    assert len(FakeModel.titles) == n and page.locator("#titleText").inner_text() == "hi"  # too little to go on
+    # Sending a message cancels the naming; it is done after that answer instead.
+    say(page, "name this slowly please")
+    page.get_by_text("DONE: name this slowly").wait_for()
+    page.wait_for_function("() => naming && !run")
+    say(page, "keep going")
+    page.get_by_text("DONE: keep going").wait_for()
+    wait_title(page, "Dice Game Rules")
+    assert len(FakeModel.titles) == n + 2 and page.locator(".user").count() == 3
+    # Naming finishes for the chat it belongs to, even if you have moved on.
+    page.get_by_role("button", name="New chat").click()
+    say(page, "another one, slowly")
+    page.get_by_text("DONE: another one").wait_for()
+    page.wait_for_function("() => naming && !run")
+    old = page.evaluate("() => chat.id")
+    page.get_by_role("button", name="New chat").click()
+    page.wait_for_function("() => !naming", timeout=8000)
+    saved = app.get(f"/api/chats/{old}")
+    assert saved["title"] == "Dice Game Rules" and len(saved["msgs"]) == 2
+    assert page.locator("#titleText").inner_text() == "New chat"
+    # A chat deleted while it is being named stays deleted.
+    say(page, "delete me slowly")
+    page.get_by_text("DONE: delete me").wait_for()
+    page.wait_for_function("() => naming && !run")
+    gone = page.evaluate("() => chat.id")
+    page.get_by_role("button", name="Chats").click()
+    page.once("dialog", lambda d: d.accept())
+    page.get_by_role("button", name="Delete delete me slowly").click()
+    page.wait_for_function("() => !naming")
+    page.wait_for_timeout(300)
+    assert gone not in [c["id"] for c in app.get("/api/chats")]
 
 
 def test_page_web(page, web):

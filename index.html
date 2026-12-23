@@ -417,16 +417,40 @@ function drawList(){
 
 // ---- chats ----
 const KEEP=new Set(['_el','_answer','_live','_status']);
-async function save(){
-  const body=JSON.stringify(chat,(k,v)=>KEEP.has(k)?undefined:v);
-  const r=await api('/api/chats/'+chat.id,{method:'PUT',body}).catch(()=>null);
+async function save(c=chat){
+  const body=JSON.stringify(c,(k,v)=>KEEP.has(k)?undefined:v);
+  const r=await api('/api/chats/'+c.id,{method:'PUT',body}).catch(()=>null);
   if(!r?.ok)console.error('Chat was not saved');
-  list=[{id:chat.id,title:chat.title},...list.filter(c=>c.id!==chat.id)];drawList();
+  list=[{id:c.id,title:c.title},...list.filter(x=>x.id!==c.id)];drawList();
+}
+// After an answer, Glimmer names the chat in a small request of its own. Sending a message cancels it, so it
+// never holds you up; it then tries again after the next answer. Until then the first message is the name.
+const TITLE='Write a title for this chat: 3 to 5 words that say what it is about, in the language the user writes in. Reply with the title only, without quotes or a period.';
+let naming=null;
+async function nameChat(c){
+  const words=m=>typeof m.content==='string'?m.content:m.content.map(p=>p.text||'').join(' ');
+  const asked=c.msgs.filter(m=>m.role==='user').map(words).join('\n').trim(),answer=c.msgs.findLast(m=>m.role==='assistant'&&m.content);
+  if(c.named||!answer||asked.length<12)return;  // "hi" says nothing about the chat yet
+  const stop=naming=new AbortController();
+  try{
+    const r=await api('/api/chat',{method:'POST',signal:stop.signal,body:JSON.stringify({reasoning_effort:'low',max_tokens:1000,temperature:.3,messages:[
+      {role:'system',content:TITLE},{role:'user',content:`User: ${asked.slice(0,1500)}\n\nAssistant: ${answer.content.slice(0,500)}`}]})});
+    let text='',ended=false;
+    for(const l of (await r.text()).split('\n')){
+      if(!l.startsWith('data: {'))continue;
+      const x=JSON.parse(l.slice(6)).choices?.[0];text+=x?.delta?.content||'';if(x?.finish_reason==='stop')ended=true}
+    const title=text.trim().split('\n')[0].replace(/^[\s"'“”*#]+|[\s"'“”*.]+$/g,'').split(/\s+/).slice(0,6).join(' ').slice(0,60);
+    if(!ended||!title||stop.signal.aborted)return;
+    for(const x of new Set([c,...(chat.id===c.id?[chat]:[])])){x.title=title;x.named=true}
+    await save(c);
+  }catch(e){if(!stop.signal.aborted)console.warn('Chat was not named:',e.message)}
+  finally{if(naming===stop)naming=null}
 }
 function newChat(){chat={id:crypto.randomUUID(),title:'New chat',msgs:[]};draw();drawList();$('input').focus()}
 async function openChat(id){const r=await api('/api/chats/'+id);if(r.ok){chat=await r.json();$('menu').hidePopover();draw();drawList()}}
 async function removeChat(c){
   if(!confirm(`Delete "${c.title}"?`))return;
+  naming?.abort();  // or its save would bring the chat back
   await api('/api/chats/'+c.id,{method:'DELETE'});list=list.filter(x=>x.id!==c.id);
   if(c.id===chat.id)newChat();else drawList();
 }
@@ -526,7 +550,7 @@ function busy(on){const b=$('send');b.classList.toggle('busy',on);b.setAttribute
 async function send(){
   if(run)return run.abort();
   const text=$('input').value.trim();if(!text&&!pics.length)return;
-  run=new AbortController();const {signal}=run;
+  naming?.abort();run=new AbortController();const {signal}=run;
   busy(true);
   if(!chat.msgs.length)chat.title=(text||'Image').slice(0,60);
   add({role:'user',content:pics.length?[...pics.map(url=>({type:'image_url',image_url:{url}})),{type:'text',text:text||'Describe this image.'}]:text});
@@ -540,6 +564,7 @@ async function send(){
       if(!calls.length||signal.aborted)break;
       if(i+1>=MAX_ROUNDS){add({role:'assistant',content:'',_error:`Paused after ${MAX_ROUNDS} rounds of tool use. Send "continue" to keep going.`});break}
     }
+    if(!signal.aborted)nameChat(chat);
   }finally{run=null;busy(false);drawList();$('input').focus()}
 }
 

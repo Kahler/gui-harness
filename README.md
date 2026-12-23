@@ -13,6 +13,7 @@ Needs `mlx_vlm.server` (`uv tool install mlx-vlm`).
   the internet and read other files. The sandbox limits accidents; it is not a guarantee against hostile code.
 - **Web:** `web_search` and `read_page` use [Tavily](https://tavily.com). Put `TAVILY_API_KEY=...` in `.env`.
   Searches and page addresses are sent to Tavily. Glimmer can open only links that a search returned or you typed.
+- **Chat names:** after the first answer, Glimmer names the chat in the background.
 - **MCP:** put servers in `mcp.json` (`{"mcpServers": {...}}`). They run outside the sandbox.
 - **Private data:** `chats/`, `undo/`, `workspace/`, `mcp.json` and `.env` stay out of Git.
 
