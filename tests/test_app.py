@@ -592,6 +592,60 @@ def test_page_web(page, web):
     assert "Link to your sources" in FakeModel.seen[-1]["messages"][0]["content"]
 
 
+def test_page_steps_fold(app, page):
+    """The stand-in answers after each call, so join the calls into one run of steps as the real model makes them."""
+    (app.work / "one.txt").write_text("1")
+    page.evaluate("""() => {
+      const t = (name, args, content = 'ok', state = 'done') => ({role: 'tool', name, content, _args: args, _state: state});
+      const think = {role: 'assistant', content: '', _think: 'hmm', tool_calls: []};
+      chat.msgs = [{role: 'user', content: 'go'}, {...think}, t('list_files', {}), {...think}, t('read_file', {path: 'a/one.txt'}),
+        t('web_search', {query: 'x'}), t('web_search', {query: 'y'}),
+        t('run_command', {purpose: 'Check for <b>errors</b>', command: 'false'}, '[exit code 1]'), {...think},
+        {...t('write_file', {purpose: 'Add the rules', path: 'r.txt'}), _diff: '@@ -0,0 +1 @@\\n+hi', _undo: 'x'},
+        t('read_file', {path: 'r.txt'}), {role: 'assistant', content: 'All done'}];
+      draw()}""")
+    steps = page.locator(".steps")
+    assert steps.count() == 1  # the file change and the single step after it stay as they are
+    line = steps.locator("> summary")
+    assert line.inner_text().split("\n")[0] == "Looked through files, viewed one.txt, searched the web 2 times, ran a command"
+    assert "1 did not work" in line.inner_text()
+    assert not page.get_by_text("Check for <b>errors</b>").is_visible()
+    line.click()
+    page.get_by_text("Check for <b>errors</b>").click()
+    assert page.locator("pre.term").inner_text() == "false"
+    page.get_by_role("button", name="Undo").wait_for()
+    assert page.get_by_text("Add the rules").is_visible()
+    # Finished steps join the group while Glimmer works, and the one you are reading stays open.
+    page.evaluate("() => { newChat(); add({role: 'user', content: 'go'}) }")
+    page.evaluate("""() => { window.a = {role: 'tool', name: 'read_file', _args: {path: 'a.txt'}, content: 'text', _state: 'done'}; add(a);
+      a._el.querySelector('details').open = true;
+      window.b = {role: 'tool', name: 'read_file', _args: {path: 'b.txt'}, content: '', _state: 'run'}; add(b) }""")
+    assert steps.count() == 0
+    page.evaluate("() => { b._state = 'done'; redraw(b) }")
+    page.get_by_text("Viewed 2 files").wait_for()
+    assert steps.get_by_text("text", exact=True).is_visible()
+    assert "_group" not in page.evaluate("() => JSON.stringify(chat, (k, v) => KEEP.has(k) ? undefined : v)")
+
+
+def test_page_says_what_a_command_is_for(app, page):
+    say(page, 'call run_command {"purpose": "Say hello", "command": "echo hi there"}')
+    card = page.locator(".tool.ask")
+    card.get_by_text("Say hello").wait_for()
+    assert card.locator("pre").inner_text() == "echo hi there"  # the real command is always shown
+    card.get_by_role("button", name="Allow", exact=True).click()
+    page.get_by_text("DONE: hi there").wait_for()
+    assert page.locator(".tool summary .label").inner_text() == "Say hello"
+    for name, args, why in [("write_file", {"content": "old"}, "Start the notes"),
+                            ("edit_file", {"old_text": "old", "new_text": "new"}, "Update the notes")]:
+        say(page, f"call {name} " + json.dumps({"purpose": why, "path": "why.txt", **args}))
+        card.get_by_text(why).wait_for()
+        assert card.locator(".diff").count() == 1
+        card.get_by_role("button", name="Allow", exact=True).click()
+        page.locator("summary .why", has_text=why).wait_for()
+        page.locator("#send:not(.busy)").wait_for()
+    assert (app.work / "why.txt").read_text() == "new"
+
+
 def test_page_deny(app, page):
     say(page, 'call write_file {"path": "no.txt", "content": "x"}')
     page.get_by_role("button", name="Don't allow").click()

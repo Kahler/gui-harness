@@ -15,6 +15,8 @@ Needs `mlx_vlm.server` (`uv tool install mlx-vlm`).
   Searches and page addresses are sent to Tavily. Glimmer can open only links that a search returned or you typed.
 - **Dictation:** the microphone button turns speech into text with Whisper large-v3-turbo, on this Mac. The first use
   downloads the model (1.6 GB). Recordings are never saved.
+- **Steps:** Glimmer says what each command and file change is for. Finished steps fold into one line; file changes
+  stay visible.
 - **Chat names:** after the first answer, Glimmer names the chat in the background.
 - **MCP:** put servers in `mcp.json` (`{"mcpServers": {...}}`). They run outside the sandbox.
 - **Private data:** `chats/`, `undo/`, `workspace/`, `mcp.json` and `.env` stay out of Git.

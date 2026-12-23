@@ -190,16 +190,18 @@ def spec(fn, desc, ask, **props):
 
 
 P = ("string", "Path relative to the workspace")
+# Shown to the user and never used by the tool itself. It comes first so the page can show it while the rest is written.
+WHY = ("string", "What this does, for the user to read: 3 to 8 plain words in the language the user writes in (Danish if they write Danish), like 'Check the game for errors'")
 BUILTIN = {s[2]["name"]: s for s in (
     spec(list_files, "List files in the workspace folder, recursively.", False, path=P),
     spec(read_file, "Read a text file in the workspace.", False, path=P,
          start_line=("integer", "First line to read, from 1")),
-    spec(write_file, "Create or completely replace a text file in the workspace.", True, path=P,
+    spec(write_file, "Create or completely replace a text file in the workspace.", True, purpose=WHY, path=P,
          content=("string", "The full file content")),
-    spec(edit_file, "Replace one exact piece of text in a workspace file.", True, path=P,
+    spec(edit_file, "Replace one exact piece of text in a workspace file.", True, purpose=WHY, path=P,
          old_text=("string", "Exact text to replace; must occur once"), new_text=("string", "Replacement text")),
     spec(run_command, "Run a zsh command in the workspace folder. It can write only inside the workspace.", True,
-         command=("string", "The zsh command")),
+         purpose=WHY, command=("string", "The zsh command")),
 )}
 
 
@@ -438,6 +440,8 @@ async def tools(req):
 async def call_tool(req):
     b = await req.json()
     name, a = b["name"], b["arguments"]
+    if name in BUILTIN:
+        a.pop("purpose", None)  # only for the user to read
     try:
         if name in CHANGES:
             out, uid = await asyncio.to_thread(change, name, a, b.get("seen"))
@@ -461,6 +465,7 @@ async def call_tool(req):
 @api
 async def preview_tool(req):
     b = await req.json()
+    b["arguments"].pop("purpose", None)
     try:
         return JSONResponse(await asyncio.to_thread(preview, b["name"], b["arguments"]))
     except Exception as e:
