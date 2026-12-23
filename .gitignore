@@ -9,3 +9,4 @@ __pycache__/
 mcp.json
 # API keys
 .env
+references/
