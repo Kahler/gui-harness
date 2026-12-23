@@ -114,7 +114,11 @@ footer::before{content:'';position:absolute;inset:-36px 0 auto;height:36px;backg
 .effort{position:relative;display:flex;align-items:center}.effort svg{position:absolute;right:10px;width:12px;height:12px;fill:none;stroke:var(--dim);pointer-events:none}
 #toolsBtn{width:auto;display:flex;gap:6px;padding:0 11px;border-radius:12px;font-size:14px;font-variant-numeric:tabular-nums}
 #toolsBtn.on{background:var(--tint);color:var(--link)}
-#send{margin-left:auto;width:42px;height:42px;padding:0;display:grid;place-items:center}
+#mic{margin-left:auto}#mic.on{background:light-dark(#d92d20,#e5484d);color:#fff;animation:mic 1.6s infinite}#mic.busy{opacity:.45}
+@keyframes mic{from{box-shadow:0 0 0 0 #e5484d80}to{box-shadow:0 0 0 10px #e5484d00}}@media(prefers-reduced-motion:reduce){#mic.on{animation:none}}
+#talk{display:flex;gap:12px;align-items:center;padding:8px 8px 0;font-size:14px;color:var(--dim);font-variant-numeric:tabular-nums}#talk:has(#heard:empty),#talk:not(.on) label{display:none}
+#talk select{appearance:none;border:0;border-radius:99px;background:var(--panel);font-size:13.5px;padding:3px 28px 3px 12px;cursor:pointer;field-sizing:content}
+#send{width:42px;height:42px;padding:0;display:grid;place-items:center}
 #send .halt{display:none;fill:currentColor;stroke:none}#send.busy .halt{display:block}#send.busy .go{display:none}
 #pics{display:flex;gap:8px;flex-wrap:wrap}#pics:not(:empty){margin:0 4px 12px}
 #pics button{display:flex;align-items:center;gap:8px;border-style:dashed;padding:5px 12px 5px 6px;font-size:14px}#pics img{width:32px;height:24px;object-fit:cover;border-radius:8px}#pics svg{width:14px;height:14px;color:var(--dim)}
@@ -147,6 +151,7 @@ input[type=checkbox]:checked{background:var(--accent)}input[type=checkbox]:check
   <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></symbol>
   <symbol id="i-tools" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.700"/><circle cx="8" cy="17" r="2.700"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.500 7l1 13h9l1-13M10 11v5M14 11v5"/></symbol>
   <symbol id="i-halt" viewBox="0 0 24 24"><rect x="6.500" y="6.500" width="11" height="11" rx="2.500"/></symbol>
@@ -165,11 +170,13 @@ input[type=checkbox]:checked{background:var(--accent)}input[type=checkbox]:check
     <div id="box">
       <div id="pics"></div>
       <textarea id="input" rows="1" placeholder="Ask Glimmer anything" aria-label="Message"></textarea>
+      <div id="talk"><span id="heard" role="status"></span><label class="effort"><select id="lang" aria-label="Language you are speaking"></select><svg><use href="#i-down"/></svg></label></div>
       <div class="bar">
         <button id="attach" class="icon" aria-label="Add image" title="Add image"><svg><use href="#i-plus"/></svg></button><input id="file" type="file" accept="image/*" multiple hidden>
         <div class="model"><svg><use href="#i-spark"/></svg><span>Glimmer 1.5</span>
           <label class="effort"><select id="effort" aria-label="Effort" title="Effort: how long Glimmer thinks before it answers"><optgroup label="Effort"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Max</option></optgroup></select><svg><use href="#i-down"/></svg></label></div>
         <button id="toolsBtn" class="icon" title="Tools"><svg><use href="#i-tools"/></svg><span id="toolCount"></span></button>
+        <button id="mic" class="icon" aria-label="Dictate" title="Dictate"><svg><use href="#i-mic"/></svg></button>
         <button id="send" class="main" aria-label="Send"><svg class="go"><use href="#i-arrow"/></svg><svg class="halt"><use href="#i-halt"/></svg></button>
       </div>
     </div>
@@ -549,6 +556,8 @@ async function useTool(c,signal){
 function busy(on){const b=$('send');b.classList.toggle('busy',on);b.setAttribute('aria-label',on?'Stop':'Send')}
 async function send(){
   if(run)return run.abort();
+  if(mic==='on')return endTalk();  // finish the dictation first, so you can read it before it is sent
+  if(mic==='busy')return;
   const text=$('input').value.trim();if(!text&&!pics.length)return;
   naming?.abort();run=new AbortController();const {signal}=run;
   busy(true);
@@ -586,6 +595,56 @@ async function addPics(files){
   drawPics();
 }
 
+// ---- dictation ----
+const MAX_TALK=600; // seconds
+let mic='',rec=null;
+// Whisper guesses the language much better between the ones this browser is set to than between all 99.
+const spoken=[...new Set([...navigator.languages.map(l=>l.split('-')[0]),'en'])];
+for(const l of ['',...spoken])$('lang').append(new Option(l?new Intl.DisplayNames('en',{type:'language'}).of(l):'Detect language',l));
+$('lang').value=spoken.includes(store('lang'))?store('lang'):'';$('lang').onchange=e=>store('lang',e.target.value);
+function setMic(state,note=''){
+  mic=state;const b=$('mic'),label=state==='on'?'Stop dictating (Esc to cancel)':'Dictate';
+  b.className='icon '+state;b.setAttribute('aria-label',label);b.title=label;$('heard').textContent=note;$('talk').className=state;
+}
+const endTalk=()=>{if(rec.state==='recording')rec.stop()};
+async function dictate(){
+  if(mic==='on')return endTalk();
+  if(mic)return;
+  setMic('busy','Waiting for the microphone…');
+  let stream;
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
+  catch(e){return setMic('',e.name==='NotAllowedError'?'The microphone is blocked. Allow it for this page in your browser, and for the browser in System Settings, Privacy & Security, Microphone.'
+    :e.name==='NotFoundError'?'No microphone was found.':'The microphone could not be used: '+e.message)}
+  api('/api/dictate',{method:'POST'}).catch(()=>{});  // get the speech model ready while you talk
+  const parts=[],start=Date.now(),r=rec=new MediaRecorder(stream);
+  const tick=()=>{const s=Math.floor((Date.now()-start)/1000);if(s>=MAX_TALK)return endTalk();
+    setMic('on',`Listening ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`)};
+  const timer=setInterval(tick,1000);
+  r.ondataavailable=e=>parts.push(e.data);
+  r.onstop=async()=>{
+    clearInterval(timer);stream.getTracks().forEach(t=>t.stop());
+    if(r._cancel)return setMic('');
+    setMic('busy','Turning speech into text…');
+    const slow=setTimeout(()=>setMic('busy','Turning speech into text… The first time takes longer.'),5000);
+    let note='';
+    try{
+      // Whisper wants 16 kHz mono, and decoding to this rate resamples.
+      const sound=await new OfflineAudioContext(1,1,16000).decodeAudioData(await new Blob(parts).arrayBuffer());
+      const pcm=Int16Array.from(sound.getChannelData(0),x=>Math.max(-1,Math.min(1,x))*32767);
+      const a=await (await api('/api/dictate?languages='+($('lang').value||spoken),{method:'POST',body:pcm})).json();
+      if(a.error)throw Error(a.error);
+      if(a.text)insert(a.text);else note='No speech was heard.';
+    }catch(e){note='Dictation failed: '+e.message}
+    clearTimeout(slow);setMic('',note);
+  };
+  r.start();tick();
+}
+function insert(text){
+  const i=$('input'),a=i.selectionStart,b=i.selectionEnd,v=i.value;
+  i.setRangeText((a&&!/\s/.test(v[a-1])?' ':'')+text+(v[b]&&!/[\s.,!?;:]/.test(v[b])?' ':''),a,b,'end');grow();i.focus();
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&mic==='on'){rec._cancel=true;endTalk()}});
+
 // ---- tools panel ----
 function countTools(){const n=active().length,b=$('toolsBtn');$('toolCount').textContent=n;b.classList.toggle('on',n>0);b.setAttribute('aria-label',`Tools (${n})`)}
 async function loadTools(reload){
@@ -615,7 +674,7 @@ $('input').oninput=grow;
 $('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!run)send()}};
 $('input').onpaste=e=>{if(e.clipboardData.files.length){e.preventDefault();addPics(e.clipboardData.files)}};
 document.ondragover=e=>e.preventDefault();document.ondrop=e=>{e.preventDefault();addPics(e.dataTransfer.files)};
-$('send').onclick=send;$('new').onclick=newChat;
+$('send').onclick=send;$('mic').onclick=dictate;$('new').onclick=newChat;
 $('attach').onclick=()=>$('file').click();$('file').onchange=e=>{addPics([...e.target.files]);e.target.value=''};
 $('effort').value=store('effort')||'low';$('effort').onchange=e=>store('effort',e.target.value);
 $('toolsBtn').onclick=()=>{loadTools();$('dlg').showModal()};$('close').onclick=()=>$('dlg').close();$('reload').onclick=()=>loadTools(true);

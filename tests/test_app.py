@@ -9,7 +9,7 @@
 
 The browser tests use Google Chrome.
 """
-import json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+import json, os, random, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -102,11 +102,26 @@ class FakeModel(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(out if ok else {}).encode())
 
 
+# Stands in for dictate.py: a 6-byte recording makes it crash, and it answers with what it was sent.
+FAKE_EARS = """import json, os, sys
+open("ears.pid", "w").write(str(os.getpid()))
+read = sys.stdin.buffer.read
+while line := sys.stdin.buffer.readline():
+    ask = json.loads(line)
+    pcm = read(ask["bytes"])
+    open("ears.ask", "w").write(",".join(ask["languages"]))
+    if len(pcm) == 6: sys.exit(1)
+    loud = max((abs(int.from_bytes(pcm[i:i+2], "little", signed=True)) for i in range(0, len(pcm), 2)), default=0)
+    print(json.dumps({"text": f"heard {round(len(pcm) / 32000)} s {'sound' if loud > 300 else 'silence'}" if pcm else ""}), flush=True)
+"""
+
+
 class App:
     def __init__(self, folder, model_port):
         self.dir, self.work, self.port = folder, folder / "workspace", free_port()
         for f in ("app.py", "index.html"):
             shutil.copy(REPO / f, folder)
+        (folder / "dictate.py").write_text(FAKE_EARS)
         (folder / "srv.py").write_text(
             'from mcp.server.mcpserver import MCPServer\ns = MCPServer("demo")\n@s.tool()\n'
             'def shout(text: str) -> str:\n    "Shout"\n    return text.upper()\ns.run()\n')
@@ -147,6 +162,14 @@ class App:
 
     def web(self, name, links=(), **a):
         return self.get("/api/tool", {"name": name, "arguments": a, "links": list(links)})
+
+    def hear(self, pcm, token=None):
+        r = urllib.request.Request(self.url + "/api/dictate", pcm, {"X-Token": token or self.token})
+        try:
+            with urllib.request.urlopen(r, timeout=60) as x:
+                return json.loads(x.read())
+        except urllib.error.HTTPError as e:
+            return {"status": e.code}
 
     def sh(self, command):
         return self.tool("run_command", command=command)["output"]
@@ -304,30 +327,66 @@ def test_commands_cannot_use_other_programs(app):
     assert "[exit code 0]" not in app.sh(f"curl -s -m 5 {app.url}/")  # it can't approve its own requests
 
 
+# ---------- dictation ----------
+def test_dictation(app):
+    assert app.hear(b"\1\1" * 16000, token="wrong") == {"status": 403}
+    assert app.hear(b"") == {"text": ""}
+    assert app.hear(b"\1\0" * 32000) == {"text": "heard 2 s silence"}
+    assert "stopped" in app.hear(b"\1" * 6)["error"]
+    assert app.hear(b"\0\x10" * 16000) == {"text": "heard 1 s sound"}  # it was started again
+    assert app.hear(bytes(20_000_000)) == {"status": 413}
+
+
+@live
+@pytest.mark.parametrize("voice,said,words", [
+    ("Samantha", "Can you make the dice bigger, and then run the tests again?", ["dice", "bigger", "run the tests"]),
+    ("Sara", "Kan du gøre terningerne større, og så køre testene igen bagefter?", ["terningerne", "større", "igen"])])
+def test_live_dictation(tmp_path, voice, said, words):
+    wav = tmp_path / "x.wav"
+    subprocess.run(["say", "-v", voice, "-o", wav, "--data-format=LEI16@16000", said], check=True)
+    pcm = wav.read_bytes().split(b"data", 1)[1][4:]
+    noise = random.Random(0)
+    hiss = b"".join(int(noise.gauss(0, 200)).to_bytes(2, "little", signed=True) for _ in range(48000))
+    ask = b"".join(json.dumps({"bytes": len(x), "languages": ["en", "da"]}).encode() + b"\n" + x for x in (bytes(64000), hiss, pcm))
+    out = subprocess.run(["uv", "run", REPO / "dictate.py"], input=ask, capture_output=True, timeout=120).stdout
+    silence, hiss, speech = [json.loads(x) for x in out.splitlines()]
+    print(speech)
+    assert silence == hiss == {"text": ""} and all(w in speech["text"].lower() for w in words)
+
+
 # ---------- quitting ----------
 @pytest.mark.parametrize("signals", [["SIGINT"], ["SIGINT", "SIGINT", "SIGINT"], ["SIGTERM"], ["SIGHUP"]], ids="-".join)
-def test_quitting_always_stops_the_model(tmp_path, monkeypatch, signals):
-    """Ctrl+C, impatient Ctrl+C, kill, and closing the terminal window."""
+def test_quitting_always_stops_the_models(tmp_path, monkeypatch, signals):
+    """Ctrl+C, impatient Ctrl+C, kill, and closing the terminal window. Both Glimmer and the speech model."""
     (tmp_path / "bin").mkdir()
     exe = tmp_path / "bin/mlx_vlm.server"
     exe.write_text(f"#!/bin/sh\necho $$ > '{tmp_path}/pid'\nexec sleep 300\n")
     exe.chmod(0o755)
     monkeypatch.setenv("PATH", f"{exe.parent}:{os.environ['PATH']}")
     a = App(tmp_path, free_port())
-    pid = int((tmp_path / "pid").read_text())
-    os.kill(pid, 0)
+    a.hear(b"")
+    pids = [int((tmp_path / f).read_text()) for f in ("pid", "ears.pid")]
+    for pid in pids:
+        os.kill(pid, 0)
     for s in signals:
         os.killpg(a.proc.pid, getattr(signal, s))
         time.sleep(.05)
     a.proc.wait(30)
-    try:
-        for _ in range(50):
+    def running(pid):
+        try:
             os.kill(pid, 0)
-            time.sleep(.1)
-    except ProcessLookupError:
-        return
-    os.kill(pid, signal.SIGKILL)
-    pytest.fail("the model server was left running")
+            return True
+        except ProcessLookupError:
+            return False
+
+    for _ in range(50):
+        left = [p for p in pids if running(p)]
+        if not left:
+            return
+        time.sleep(.1)
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)
+    pytest.fail("a model was left running")
 
 
 # ---------- the page ----------
@@ -335,7 +394,7 @@ def test_quitting_always_stops_the_model(tmp_path, monkeypatch, signals):
 def chrome():
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        b = p.chromium.launch(channel="chrome")
+        b = p.chromium.launch(channel="chrome", args=["--use-fake-device-for-media-stream"])  # its microphone beeps
         yield b
         b.close()
 
@@ -480,6 +539,43 @@ def test_page_naming_never_gets_in_the_way(app, page):
     page.wait_for_function("() => !naming")
     page.wait_for_timeout(300)
     assert gone not in [c["id"] for c in app.get("/api/chats")]
+
+
+def test_page_dictation(app, page):
+    page.context.grant_permissions(["microphone"], origin=app.url)
+    mic, box = page.locator("#mic"), page.locator("#input")
+
+    def talk():
+        mic.click()
+        page.get_by_text("Listening 0:02").wait_for()
+
+    page.fill("#input", "Before after")
+    box.evaluate("e => e.setSelectionRange(6, 6)")
+    talk()
+    mic.click()
+    page.wait_for_function("() => document.querySelector('#input').value.includes('heard')")
+    assert re.fullmatch(r"Before heard [23] s sound after", box.input_value())
+    assert page.locator("#heard").inner_text() == "" and page.locator(".user").count() == 0  # never sent by itself
+    assert (app.dir / "ears.ask").read_text() == "en"  # this browser's languages
+    # Pressing Enter while talking finishes the dictation; it doesn't send.
+    page.fill("#input", "")
+    talk()
+    box.press("Enter")
+    page.wait_for_function("() => document.querySelector('#input').value.startsWith('heard')")
+    assert page.locator(".user").count() == 0
+    # Esc throws the recording away.
+    page.fill("#input", "")
+    talk()
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => !mic")
+    assert box.input_value() == ""
+    page.set_viewport_size({"width": 390, "height": 700})
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_page_dictation_blocked(page):
+    page.locator("#mic").click()
+    page.get_by_text("The microphone is blocked").wait_for()
 
 
 def test_page_web(page, web):

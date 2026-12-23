@@ -376,6 +376,32 @@ async def ensure_model():
     print("Starting Glimmer (log: model-server.log)")
 
 
+# ---------- dictation ----------
+MAX_SOUND = 16_000 * 2 * 610  # bytes: a little over the ten minutes the page allows
+ears, ears_lock = None, asyncio.Lock()
+
+
+async def hear(pcm, languages):
+    """Text for a recording. The speech model runs in dictate.py, started on first use and then kept ready."""
+    global ears
+    async with ears_lock:
+        if not ears or ears.returncode is not None:
+            with open(ROOT / "dictate.log", "w") as log:
+                ears = await asyncio.create_subprocess_exec(
+                    shutil.which("uv") or str(Path.home() / ".local/bin/uv"), "run", str(ROOT / "dictate.py"),
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
+                    start_new_session=True, limit=2**20)
+        line = b""
+        with contextlib.suppress(ConnectionError):
+            ears.stdin.write(json.dumps({"bytes": len(pcm), "languages": languages}).encode() + b"\n" + pcm)
+            await ears.stdin.drain()
+            line = await ears.stdout.readline()
+        if not line:
+            await ears.wait()  # so that the next try starts it again
+            return {"error": "The speech model stopped. Try again, or see dictate.log."}
+        return json.loads(line)
+
+
 # ---------- web API ----------
 def api(fn):
     async def wrapped(req):
@@ -439,6 +465,17 @@ async def preview_tool(req):
         return JSONResponse(await asyncio.to_thread(preview, b["name"], b["arguments"]))
     except Exception as e:
         return JSONResponse({"ok": False, "output": f"Error: {type(e).__name__}: {e}"})
+
+
+@api
+async def dictate(req):
+    """An empty recording just gets the speech model ready."""
+    pcm = bytearray()
+    async for part in req.stream():
+        pcm += part
+        if len(pcm) > MAX_SOUND:
+            return JSONResponse({"error": "That recording is too long."}, 413)
+    return JSONResponse(await hear(bytes(pcm), req.query_params.get("languages", "").split(",")))
 
 
 @api
@@ -542,6 +579,7 @@ app = Starlette(lifespan=lifespan, routes=[
     Route("/", index), Route("/api/tools", tools, methods=["GET", "POST"]),
     Route("/api/tool", call_tool, methods=["POST"]), Route("/api/chat", chat, methods=["POST"]),
     Route("/api/preview", preview_tool, methods=["POST"]), Route("/api/undo", undo, methods=["POST"]),
+    Route("/api/dictate", dictate, methods=["POST"]),
     Route("/api/chats", chats), Route("/api/chats/{id}", one_chat, methods=["GET", "PUT", "DELETE"]),
 ], middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])])
 
@@ -550,6 +588,9 @@ def stop_leftovers():
     if model_proc and model_proc.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             os.kill(model_proc.pid, signal.SIGTERM)
+    if ears and ears.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(ears.pid, signal.SIGTERM)
     shutil.rmtree(TMP, ignore_errors=True)
 
 
