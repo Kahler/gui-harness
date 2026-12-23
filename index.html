@@ -110,7 +110,8 @@ footer::before{content:'';position:absolute;inset:-36px 0 auto;height:36px;backg
 .bar{display:flex;gap:6px;align-items:center;margin-top:10px}
 .model{display:flex;align-items:center;gap:8px;background:var(--panel);border-radius:99px;padding:4px 5px 4px 12px;font-size:15px;white-space:nowrap}
 .model svg{width:17px;height:17px;fill:var(--link);stroke:none}
-.model select{appearance:none;border:0;border-radius:99px;background:light-dark(#fff,#2b2b2b);color:var(--dim);font-size:13.5px;padding:3px 12px;cursor:pointer;field-sizing:content}
+.model select{appearance:none;border:0;border-radius:99px;background:light-dark(#fff,#2b2b2b);color:var(--dim);font-size:13.5px;padding:3px 28px 3px 12px;cursor:pointer;field-sizing:content}
+.effort{position:relative;display:flex;align-items:center}.effort svg{position:absolute;right:10px;width:12px;height:12px;fill:none;stroke:var(--dim);pointer-events:none}
 #toolsBtn{width:auto;display:flex;gap:6px;padding:0 11px;border-radius:12px;font-size:14px;font-variant-numeric:tabular-nums}
 #toolsBtn.on{background:var(--tint);color:var(--link)}
 #send{margin-left:auto;width:42px;height:42px;padding:0;display:grid;place-items:center}
@@ -167,7 +168,7 @@ input[type=checkbox]:checked{background:var(--accent)}input[type=checkbox]:check
       <div class="bar">
         <button id="attach" class="icon" aria-label="Add image" title="Add image"><svg><use href="#i-plus"/></svg></button><input id="file" type="file" accept="image/*" multiple hidden>
         <div class="model"><svg><use href="#i-spark"/></svg><span>Glimmer 1.5</span>
-          <select id="effort" aria-label="Thinking level" title="How long Glimmer thinks before it answers"><option value="low">Low thinking</option><option value="medium">Medium thinking</option><option value="high">High thinking</option><option value="xhigh">Max thinking</option></select></div>
+          <label class="effort"><select id="effort" aria-label="Effort" title="Effort: how long Glimmer thinks before it answers"><optgroup label="Effort"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Max</option></optgroup></select><svg><use href="#i-down"/></svg></label></div>
         <button id="toolsBtn" class="icon" title="Tools"><svg><use href="#i-tools"/></svg><span id="toolCount"></span></button>
         <button id="send" class="main" aria-label="Send"><svg class="go"><use href="#i-arrow"/></svg><svg class="halt"><use href="#i-halt"/></svg></button>
       </div>
