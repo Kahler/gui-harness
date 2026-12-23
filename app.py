@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent
 CHATS = ROOT / "chats"
 UNDO = ROOT / "undo"
 MCP_FILE = ROOT / "mcp.json"
+KEYS = ROOT / ".env"
 TOKEN = secrets.token_urlsafe(32)
 MAX_OUT = 12_000  # characters of tool output given to the model (about 20s of reading)
 
@@ -158,7 +159,7 @@ TMP = Path(tempfile.mkdtemp(prefix="glimmer-")).resolve()
 def sandboxed(command):
     home = Path.home().resolve()
     # The app's own data is off limits too, unless the workspace is the app folder itself.
-    private = [home / s for s in SECRETS] + [CHATS, UNDO, MCP_FILE]
+    private = [home / s for s in SECRETS] + [CHATS, UNDO, MCP_FILE, KEYS]
     rules = " ".join(f"(subpath {json.dumps(str(p), ensure_ascii=False)})" for p in private)
     return ["/usr/bin/sandbox-exec", "-D", f"WORK={WORK}", "-D", f"TMP={TMP}", "-D", f"HOME={home}",
             "-p", SANDBOX % (rules, args.port), "/bin/zsh", "-c", command]
@@ -182,7 +183,7 @@ async def run_command(command):
 
 
 def spec(fn, desc, ask, **props):
-    optional = {"start_line"} | ({"path"} if fn is list_files else set())
+    optional = {"start_line", "part"} | ({"path"} if fn is list_files else set())
     return fn, ask, {"name": fn.__name__, "description": desc, "parameters": {
         "type": "object", "properties": {k: {"type": t, "description": d} for k, (t, d) in props.items()},
         "required": [k for k in props if k not in optional]}}
@@ -199,6 +200,75 @@ BUILTIN = {s[2]["name"]: s for s in (
          old_text=("string", "Exact text to replace; must occur once"), new_text=("string", "Replacement text")),
     spec(run_command, "Run a zsh command in the workspace folder. It can write only inside the workspace.", True,
          command=("string", "The zsh command")),
+)}
+
+
+# ---------- web (Tavily) ----------
+TAVILY = os.environ.get("GLIMMER_TAVILY_URL", "https://api.tavily.com")
+pages: dict[str, str] = {}  # recently read pages, so later parts cost nothing
+
+
+def web_key():
+    """Read on every use, so a new key works without a restart."""
+    with contextlib.suppress(OSError):
+        for line in KEYS.read_text().splitlines():
+            name, _, value = line.partition("=")
+            if name.strip() == "TAVILY_API_KEY":
+                return value.strip().strip("\"'")
+    return ""
+
+
+async def tavily(path, body):
+    try:
+        async with httpx.AsyncClient(timeout=45) as c:
+            r = await c.post(f"{TAVILY}/{path}", json=body, headers={"Authorization": f"Bearer {web_key()}"})
+    except httpx.HTTPError as e:
+        raise ValueError(f"Could not reach Tavily ({type(e).__name__})")
+    if r.status_code != 200:
+        raise ValueError({401: "Tavily did not accept the API key. The user should check it in the .env file.",
+                          429: "Too many searches at once. Wait a moment.",
+                          432: "The Tavily plan's credits are used up.", 433: "The Tavily spending limit is reached.",
+                          }.get(r.status_code, f"Tavily returned error {r.status_code}"))
+    return r.json()
+
+
+def same_link(url):
+    """Compare links without the parts that don't change which page they mean."""
+    return re.sub(r"^(https?://)?(www\.)?", "", url.strip().split("#")[0], flags=re.I).rstrip("/.,;:!?)]}>'\"")
+
+
+async def web_search(query, links):
+    r = await tavily("search", {"query": query, "max_results": 6, "search_depth": "basic"})
+    found = r.get("results", [])
+    text = "\n\n".join(f"{i}. {x['title']}\n{x['url']}\n{x['content'][:700]}" for i, x in enumerate(found, 1))
+    return text or "No results", [x["url"] for x in found]
+
+
+async def read_page(url, links, part=1):
+    # Only links from a search or from the user. Otherwise a malicious page could have the
+    # model open an address that has private data written into it.
+    if same_link(url) not in {same_link(x) for x in links}:
+        raise ValueError("Only links from web_search results or from the user can be opened. Search for the page first.")
+    if url not in pages:
+        r = await tavily("extract", {"urls": [url], "format": "markdown"})
+        if not r.get("results"):
+            raise ValueError("That page could not be read. Try another result.")
+        while len(pages) >= 20:
+            pages.pop(next(iter(pages)))
+        # Pictures and long link targets cost reading time and say little.
+        text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", r["results"][0]["raw_content"] or "")
+        pages[url] = re.sub(r"\n\s*\n\s*\n+", "\n\n", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)).strip()
+    text, n = pages[url], max(int(part), 1)
+    total = max(1, -(-len(text) // MAX_OUT))
+    body = text[(n - 1) * MAX_OUT:n * MAX_OUT] or "(nothing here)"
+    return body + (f"\n[part {n} of {total}]" if total > 1 else ""), []
+
+
+WEB = {s[2]["name"]: s for s in (
+    spec(web_search, "Search the web. Returns titles, links and short summaries.", False,
+         query=("string", "What to search for. Never include private data.")),
+    spec(read_page, "Read the text of a web page found with web_search or given by the user.", False,
+         url=("string", "The link"), part=("integer", "For long pages: which part to read, from 1")),
 )}
 
 
@@ -330,6 +400,9 @@ async def tools(req):
         await load_mcp()
     groups = [{"name": "Built in", "status": "connected",
                "tools": [{**s, "ask": ask, "once": n == "run_command"} for n, (_, ask, s) in BUILTIN.items()]}]
+    ready = bool(web_key())
+    groups.append({"name": "Web", "status": "connected" if ready else f"Add a Tavily key to {KEYS} to turn this on",
+                   "tools": [{**s, "ask": ask} for _, ask, s in WEB.values()] if ready else []})
     groups += [{"name": s.name, "status": s.status, "tools": [{**t, "ask": True} for _, t in s.tools.values()]}
                for s in servers.values()]
     return JSONResponse({"groups": groups, "workspace": str(WORK), "mcp_file": str(MCP_FILE), "error": mcp_error})
@@ -343,6 +416,9 @@ async def call_tool(req):
         if name in CHANGES:
             out, uid = await asyncio.to_thread(change, name, a, b.get("seen"))
             return JSONResponse({"ok": True, "output": out, "undo": uid})
+        if name in WEB:
+            out, links = await WEB[name][0](**a, links=b.get("links") or [])
+            return JSONResponse({"ok": True, "output": out, "links": links})
         if name in BUILTIN:
             fn = BUILTIN[name][0]
             out = await fn(**a) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **a)

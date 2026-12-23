@@ -28,7 +28,7 @@ def free_port():
 
 # ---------- stand-in model: a user message "call NAME {json}" makes it call that tool ----------
 class FakeModel(BaseHTTPRequestHandler):
-    seen = []
+    seen, web = [], []
 
     def log_message(self, *a): pass
 
@@ -37,6 +37,8 @@ class FakeModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path in ("/search", "/extract"):
+            return self.tavily(body)
         FakeModel.seen.append(body)
         self.send_response(200); self.end_headers()
         last = body["messages"][-1]
@@ -80,6 +82,19 @@ class FakeModel(BaseHTTPRequestHandler):
             pass  # the user pressed Stop
 
 
+    def tavily(self, body):
+        FakeModel.web.append((self.path, body))
+        ok = self.headers["Authorization"] == "Bearer good-key"
+        self.send_response(200 if ok else 401); self.end_headers()
+        if self.path == "/search":
+            out = {"results": [{"title": "Example", "url": "https://www.example.com/a", "content": "A summary"}]}
+        elif "broken" in body["urls"][0]:
+            out = {"results": [], "failed_results": [{"url": body["urls"][0], "error": "no"}]}
+        else:
+            out = {"results": [{"url": body["urls"][0], "raw_content": "![pic](x.png) See [docs](https://evil.example/?q=1)\n" + "word " * 5000}]}
+        self.wfile.write(json.dumps(out if ok else {}).encode())
+
+
 class App:
     def __init__(self, folder, model_port):
         self.dir, self.work, self.port = folder, folder / "workspace", free_port()
@@ -93,7 +108,8 @@ class App:
         self.log = open(folder / "app.log", "w")
         self.proc = subprocess.Popen(["uv", "run", "app.py", "--no-browser", "--port", str(self.port),
                                       "--model-port", str(model_port)], cwd=folder, stdout=self.log, stderr=self.log,
-                                     start_new_session=True)
+                                     start_new_session=True,
+                                     env={**os.environ, "GLIMMER_TAVILY_URL": f"http://127.0.0.1:{model_port}"})
         self.url = f"http://127.0.0.1:{self.port}"
         for _ in range(240):
             try:
@@ -121,6 +137,9 @@ class App:
 
     def tool(self, name, seen=None, **a):
         return self.get("/api/tool", {"name": name, "arguments": a, "seen": seen})
+
+    def web(self, name, links=(), **a):
+        return self.get("/api/tool", {"name": name, "arguments": a, "links": list(links)})
 
     def sh(self, command):
         return self.tool("run_command", command=command)["output"]
@@ -166,6 +185,44 @@ def test_mcp(app):
     g = {x["name"]: x["status"] for x in app.get("/api/tools")["groups"]}
     assert g["demo"] == "connected" and g["broken"].startswith("error")
     assert app.tool("demo__shout", text="hi")["output"] == "HI"
+
+
+# ---------- web ----------
+@pytest.fixture
+def web(app):
+    (app.dir / ".env").write_text("# keys\nTAVILY_API_KEY='good-key'\n")
+    FakeModel.web.clear()
+    yield app
+    (app.dir / ".env").unlink()
+
+
+def test_web_needs_a_key(app):
+    g = next(g for g in app.get("/api/tools")["groups"] if g["name"] == "Web")
+    assert g["tools"] == [] and "Tavily key" in g["status"]
+
+
+def test_web_search_and_read(web):
+    r = web.web("web_search", query="q")
+    assert "https://www.example.com/a" in r["output"] and r["links"] == ["https://www.example.com/a"]
+    p = web.web("read_page", r["links"], url="http://example.com/a/")
+    assert p["ok"] and p["output"].startswith("See docs") and "evil" not in p["output"] and "[part 1 of 3]" in p["output"]
+    calls = len(FakeModel.web)
+    assert "[part 2 of 3]" in web.web("read_page", r["links"], url="http://example.com/a/", part=2)["output"]
+    assert len(FakeModel.web) == calls  # later parts are free
+    assert "could not be read" in web.web("read_page", ["x.com/broken"], url="https://x.com/broken")["output"]
+
+
+def test_web_opens_only_known_links(web):
+    for url in ("https://evil.example/?data=secret", "https://www.example.com/a?data=secret", "https://www.example.com/ab", "file:///etc/hosts"):
+        assert not web.web("read_page", ["https://www.example.com/a"], url=url)["ok"], url
+    assert FakeModel.web == []
+
+
+def test_web_key_problems(web):
+    (web.dir / ".env").write_text("TAVILY_API_KEY=bad\n")
+    r = web.web("web_search", query="q")
+    assert not r["ok"] and "did not accept" in r["output"] and "bad" not in r["output"]
+    assert "not permitted" in web.sh(f"cat '{web.dir}/.env'")
 
 
 # ---------- changes and undo ----------
@@ -359,6 +416,20 @@ def test_page_chat_menu(page):
     page.once("dialog", lambda d: d.accept())
     page.get_by_role("button", name="Delete menu check").first.click()
     page.get_by_text("What are we working on?").wait_for()
+
+
+def test_page_web(page, web):
+    page.reload()
+    page.get_by_role("button", name="Tools (8)").wait_for()
+    say(page, 'call web_search {"query": "three.js shadows"}')
+    page.get_by_text("Searched for").wait_for()
+    page.get_by_text("three.js shadows", exact=True).wait_for()
+    page.get_by_role("button", name="Send").wait_for()
+    say(page, 'call read_page {"url": "https://www.example.com/a"}')  # typed by the user, and found by the search
+    page.get_by_text("example.com", exact=True).wait_for()
+    page.get_by_role("button", name="Send").wait_for()
+    assert [p for p, _ in FakeModel.web] == ["/search", "/extract"]
+    assert "Link to your sources" in FakeModel.seen[-1]["messages"][0]["content"]
 
 
 def test_page_deny(app, page):

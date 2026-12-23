@@ -11,8 +11,10 @@ Needs `mlx_vlm.server` (`uv tool install mlx-vlm`).
 - **Commands:** always ask first, and run in a macOS sandbox. They can write only to the workspace and a
   temporary folder, and can't read common secrets (SSH keys, keychains, browser data). They can still use
   the internet and read other files. The sandbox limits accidents; it is not a guarantee against hostile code.
+- **Web:** `web_search` and `read_page` use [Tavily](https://tavily.com). Put `TAVILY_API_KEY=...` in `.env`.
+  Searches and page addresses are sent to Tavily. Glimmer can open only links that a search returned or you typed.
 - **MCP:** put servers in `mcp.json` (`{"mcpServers": {...}}`). They run outside the sandbox.
-- **Private data:** `chats/`, `undo/`, `workspace/` and `mcp.json` stay out of Git.
+- **Private data:** `chats/`, `undo/`, `workspace/`, `mcp.json` and `.env` stay out of Git.
 
 ## Tests
 
